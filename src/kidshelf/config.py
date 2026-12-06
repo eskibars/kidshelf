@@ -8,7 +8,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .notify import CHANNELS, SmtpSettings
+
 PROVIDERS = ("libby", "borrowbox")
+MODES = ("auto", "manual")
+DEFAULT_MODE = {"libby": "manual", "borrowbox": "auto"}  # Libby's account API is closed to us
+MANUAL_PROVIDERS = ("libby",)
 MATURITY_LEVELS = ("juvenile", "youngadult", "generalcontent", "adultonly")
 
 
@@ -28,6 +33,11 @@ class CardConfig:
     owner: str = "parent"  # "kid" | "parent"
     priority: int = 10
     enabled: bool = True
+    # "auto": kidshelf borrows itself. "manual": kidshelf asks `contact` to borrow in the
+    # real app and send the .acsm back (see manual.py).
+    mode: str = "auto"
+    contact: str | None = None  # who to ask; defaults to [rules] notify
+    lending_days: int = 14  # manual: how long a delivered book stays on his shelf
 
     @property
     def can_sign_in(self) -> bool:
@@ -46,6 +56,21 @@ class ServerConfig:
     port: int = 8765
     username: str | None = None
     password: str | None = None
+    # How a phone on your network reaches kidshelf, for links in notifications
+    # (e.g. "http://192.168.1.20:8765"). If unset, learned from the Kindle's requests.
+    public_url: str | None = None
+
+
+@dataclass(frozen=True)
+class ContactConfig:
+    name: str
+    channels: tuple[tuple[str, str], ...]  # (kind, value), e.g. ("ntfy", "https://ntfy.sh/x")
+
+
+@dataclass(frozen=True)
+class DeliveryConfig:
+    folder: str | None = None  # watched for .acsm files a grown-up drops in
+    poll_seconds: int = 15
 
 
 @dataclass(frozen=True)
@@ -53,7 +78,8 @@ class Rules:
     maturity: tuple[str, ...] = ("juvenile",)
     max_loans: int = 5
     max_holds: int = 5
-    notify_url: str | None = None
+    notify_url: str | None = None  # shorthand for a contact "default" with this ntfy topic
+    notify: str | None = None  # contact told about every borrow/hold/return
 
 
 @dataclass(frozen=True)
@@ -61,6 +87,19 @@ class Config:
     server: ServerConfig = field(default_factory=ServerConfig)
     rules: Rules = field(default_factory=Rules)
     cards: tuple[CardConfig, ...] = ()
+    contacts: dict[str, ContactConfig] = field(default_factory=dict)
+    smtp: SmtpSettings | None = None
+    delivery: DeliveryConfig = field(default_factory=DeliveryConfig)
+
+    def manual_cards(self) -> list[CardConfig]:
+        return sorted((c for c in self.cards if c.enabled and c.mode == "manual"),
+                      key=lambda c: c.sort_key)
+
+    def auto_cards(self, provider: str) -> list[CardConfig]:
+        return [c for c in self.cards_for(provider) if c.mode == "auto"]
+
+    def contact_for(self, card: CardConfig) -> str | None:
+        return card.contact or self.rules.notify
 
     def cards_for(self, provider: str, *, enabled_only: bool = True) -> list[CardConfig]:
         return sorted(
@@ -77,7 +116,8 @@ class Config:
 
 def _card(provider: str, i: int, raw: dict[str, Any]) -> CardConfig:
     where = f"[[{provider}.cards]] #{i + 1}"
-    required = ("label", "library") + (("card_number",) if provider == "borrowbox" else ())
+    manual = raw.get("mode", DEFAULT_MODE[provider]) == "manual"
+    required = ("label", "library") + (("card_number",) if provider == "borrowbox" and not manual else ())
     for key in required:
         if not str(raw.get(key, "")).strip():
             raise ConfigError(f"{where}: missing `{key}`")
@@ -100,9 +140,14 @@ def _card(provider: str, i: int, raw: dict[str, Any]) -> CardConfig:
     owner = raw.get("owner", "parent")
     if owner not in ("kid", "parent"):
         raise ConfigError(f"{where}: owner must be 'kid' or 'parent', not {owner!r}")
+    mode = raw.get("mode", DEFAULT_MODE[provider])
+    if mode not in MODES:
+        raise ConfigError(f"{where}: mode must be one of {MODES}, not {mode!r}")
+    if mode == "manual" and provider not in MANUAL_PROVIDERS:
+        raise ConfigError(f"{where}: mode = \"manual\" isn't supported for {provider} yet")
     unknown = set(raw) - {
         "label", "library", "card_number", "pin", "pin_env", "card_name", "ils", "owner",
-        "priority", "enabled",
+        "priority", "enabled", "mode", "contact", "lending_days",
     }
     if unknown:
         raise ConfigError(f"{where}: unknown keys {sorted(unknown)}")
@@ -117,6 +162,51 @@ def _card(provider: str, i: int, raw: dict[str, Any]) -> CardConfig:
         owner=owner,
         priority=int(raw.get("priority", 10)),
         enabled=bool(raw.get("enabled", True)),
+        mode=mode,
+        contact=str(raw["contact"]) if raw.get("contact") else None,
+        lending_days=int(raw.get("lending_days", 14)),
+    )
+
+
+def _contacts(raw: dict[str, Any], notify_url: str | None) -> dict[str, ContactConfig]:
+    out: dict[str, ContactConfig] = {}
+    if not isinstance(raw, dict):
+        raise ConfigError("[contacts] should be tables: [contacts.parent1] ntfy = \"...\"")
+    for name, chans in raw.items():
+        if not isinstance(chans, dict):
+            raise ConfigError(f"[contacts.{name}] should be a table of channels, e.g. ntfy = \"...\"")
+        unknown = set(chans) - set(CHANNELS)
+        if unknown:
+            raise ConfigError(f"[contacts.{name}]: unknown channels {sorted(unknown)}; use {CHANNELS}")
+        pairs: list[tuple[str, str]] = []
+        for kind, value in chans.items():
+            for v in value if isinstance(value, list) else [value]:
+                if not str(v).strip() or str(v).strip() == "REPLACE_ME":
+                    raise ConfigError(f"[contacts.{name}] {kind}: fill it in or remove it")
+                pairs.append((kind, str(v).strip()))
+        if not pairs:
+            raise ConfigError(f"[contacts.{name}] has no channels")
+        out[name] = ContactConfig(name, tuple(pairs))
+    if notify_url and "default" not in out:
+        out["default"] = ContactConfig("default", (("ntfy", notify_url),))
+    return out
+
+
+def _smtp(raw: dict[str, Any] | None) -> SmtpSettings | None:
+    if not raw:
+        return None
+    if not raw.get("host"):
+        raise ConfigError("[smtp]: missing `host`")
+    password = raw.get("password")
+    if password is None and raw.get("password_env"):
+        password = os.environ.get(raw["password_env"])
+        if password is None:
+            raise ConfigError(f"[smtp]: env var {raw['password_env']} is not set")
+    return SmtpSettings(
+        host=str(raw["host"]), port=int(raw.get("port", 587)),
+        username=raw.get("username"), password=password,
+        sender=str(raw.get("from") or raw.get("username") or "kidshelf@localhost"),
+        starttls=bool(raw.get("starttls", True)),
     )
 
 
@@ -149,20 +239,47 @@ def parse(data: dict[str, Any]) -> Config:
     if dupe_names:
         raise ConfigError(f"card_name must be unique within a library: {sorted(dupe_names)}")
 
+    for provider in PROVIDERS:
+        modes = {c.mode for c in cards if c.provider == provider and c.enabled}
+        if len(modes) > 1:
+            raise ConfigError(f"{provider} cards must all use the same mode (found {sorted(modes)})")
+
+    notify_url = rules.get("notify_url")
+    contacts = _contacts(data.get("contacts", {}), notify_url)
+    smtp = _smtp(data.get("smtp"))
+    if any(kind == "email" for c in contacts.values() for kind, _ in c.channels) and not smtp:
+        raise ConfigError("an email contact needs an [smtp] section")
+    notify = rules.get("notify") or ("default" if notify_url else None)
+    if notify and notify not in contacts:
+        raise ConfigError(f"[rules] notify = {notify!r}: no [contacts.{notify}]")
+    for c in cards:
+        if c.enabled and c.contact and c.contact not in contacts:
+            raise ConfigError(f"card {c.label!r}: contact {c.contact!r} has no [contacts.{c.contact}]")
+        if c.enabled and c.mode == "manual" and not (c.contact or notify):
+            raise ConfigError(f"card {c.label!r} is manual: set `contact` (or [rules] notify) "
+                              "so kidshelf knows who to ask")
+
+    dl = data.get("delivery", {})
+    public_url = srv.get("public_url")
     return Config(
         server=ServerConfig(
             host=srv.get("host", "0.0.0.0"),
             port=int(srv.get("port", 8765)),
             username=srv.get("username"),
             password=srv.get("password"),
+            public_url=str(public_url).rstrip("/") if public_url else None,
         ),
         rules=Rules(
             maturity=maturity,
             max_loans=int(rules.get("max_loans", 5)),
             max_holds=int(rules.get("max_holds", 5)),
-            notify_url=rules.get("notify_url"),
+            notify_url=notify_url,
+            notify=notify,
         ),
         cards=tuple(cards),
+        contacts=contacts,
+        smtp=smtp,
+        delivery=DeliveryConfig(folder=dl.get("folder"), poll_seconds=int(dl.get("poll_seconds", 15))),
     )
 
 

@@ -4,7 +4,7 @@ from kidshelf.config import ConfigError, parse
 
 
 def base(**libby_card):
-    return {"label": "A", "library": "uslibrary", "card_number": "1", "pin": "p", **libby_card}
+    return {"label": "A", "library": "uslibrary", "card_number": "1", "pin": "p", "mode": "auto", **libby_card}
 
 
 def test_many_cards_per_provider_sorted_kid_first():
@@ -39,7 +39,7 @@ def test_same_card_twice_rejected():
 
 def test_pin_from_env(monkeypatch):
     monkeypatch.setenv("MY_PIN", "4321")
-    cfg = parse({"libby": {"cards": [{"label": "A", "library": "x", "card_number": "1", "pin_env": "MY_PIN"}]}})
+    cfg = parse({"libby": {"cards": [{"label": "A", "library": "x", "card_number": "1", "pin_env": "MY_PIN", "mode": "auto"}]}})
     assert cfg.cards[0].pin == "4321"
 
 
@@ -73,11 +73,13 @@ def test_example_config_parses():
         c["card_number"], c["pin"] = c["label"], "1"
     cfg = parse(data)
     assert [c.label for c in cfg.cards_for("borrowbox")] == ["Main library", "Second library"]
-    assert cfg.cards_for("libby") == []  # paused
+    assert cfg.cards_for("libby") == []  # off until you add a contact and enable it
+    libby = data["libby"]["cards"][0]
+    assert libby.get("mode", "manual") == "manual" and libby["contact"] == "parent1"
 
 
 def test_paired_cards_need_no_number_but_borrowbox_does():
-    cfg = parse({"libby": {"cards": [{"label": "A", "library": "uslibrary"}]}})
+    cfg = parse({"libby": {"cards": [{"label": "A", "library": "uslibrary", "mode": "auto"}]}})
     assert cfg.cards[0].card_number is None and not cfg.cards[0].can_sign_in
     with pytest.raises(ConfigError, match="card_number"):
         parse({"borrowbox": {"cards": [{"label": "B", "library": "westside"}]}})

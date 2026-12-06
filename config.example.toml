@@ -6,6 +6,9 @@ port = 8765
 # Optional HTTP basic auth. Enter the same values in KOReader's OPDS catalog settings.
 # username = "kid"
 # password = "change-me"
+# How a phone on your network reaches kidshelf, for links in notifications. If unset,
+# kidshelf uses the address the Kindle reached it at, which is usually right.
+# public_url = "http://192.168.1.20:8765"
 
 [rules]
 # Which audiences he can see: "juvenile", "youngadult", "generalcontent".
@@ -14,8 +17,45 @@ maturity = ["juvenile"]
 max_loans = 5
 # Cap on waiting-list holds.
 max_holds = 5
-# Optional ntfy.sh (or self-hosted ntfy) topic: you get a phone push for each borrow/hold/return.
+# Who hears about every borrow, hold and return (a name from [contacts] below).
+# notify = "parent1"
+# Shorthand for a contact called "default" with this ntfy topic (and notify = "default"):
 # notify_url = "https://ntfy.sh/pick-a-long-random-topic-name"
+
+# ---------------------------------------------------------------------------
+# Contacts: people kidshelf can message, each with one or more channels.
+#   ntfy     phone push: https://ntfy.sh/<topic> or your own ntfy server. Links are buttons.
+#            Pick a long random topic name: anyone who knows it can read the messages.
+#   webhook  JSON POST {title, body, tags, links: [{label, url}]} to any URL
+#   email    plain-text email (needs [smtp])
+# A channel can be a list, e.g. email = ["a@example.com", "b@example.com"].
+# Test with:  uv run kidshelf notify-test
+# ---------------------------------------------------------------------------
+
+# [contacts.parent1]
+# ntfy = "https://ntfy.sh/pick-a-long-random-topic-name"
+# email = "parent1@example.com"
+
+# [contacts.parent2]
+# webhook = "https://your-home-automation.example/hook/kidshelf"
+
+# [smtp]
+# host = "smtp.example.com"
+# port = 587
+# username = "you@example.com"
+# password_env = "KIDSHELF_SMTP_PASSWORD"   # or password = "..."
+# from = "you@example.com"
+
+# ---------------------------------------------------------------------------
+# Delivery: how a grown-up sends kidshelf an .acsm for a manual card (see Libby below).
+# The upload page is always on: every request message links to it, and
+# `uv run kidshelf deliver-link` prints it. Optionally also watch a folder:
+# drop .acsm files in (Syncthing, a network share, scp...). In Docker, use a path
+# under /app/.state so it's on the mounted volume.
+# ---------------------------------------------------------------------------
+
+# [delivery]
+# folder = "/app/.state/inbox"
 
 # ---------------------------------------------------------------------------
 # BorrowBox cards: one [[borrowbox.cards]] block per card, as many as you like.
@@ -57,27 +97,20 @@ priority = 20
 # owner = "kid"
 
 # ---------------------------------------------------------------------------
-# Libby / OverDrive cards. PAUSED: Libby's account API now needs request signing
-# that kidshelf doesn't do, so pairing can't finish (see README). Leave these
-# disabled; a headless-browser Libby provider may come later.
+# Libby / OverDrive cards: MANUAL delivery. Libby won't let kidshelf borrow, so
+# kidshelf searches the library's public catalog, and when he picks a book it
+# messages the card's contact. The grown-up borrows it in Libby, downloads the
+# .acsm (Shelf > Manage Loan > Read With... > Other Options > EPUB) and sends it
+# with the link in the message. It shows up in his "My books".
 #
-#   label, owner, priority, enabled: as above
-#   library    library key (find with `uv run kidshelf find-library "suburb"`)
-#   card_name  the card's name in Libby, when the account has several cards at one library
-#   card_number / pin / ils: sign a card in by number instead of pairing
+#   label, owner, priority, enabled: as above (kidshelf never signs in: no number or PIN)
+#   library       library key (find with `uv run kidshelf find-library "suburb"`)
+#   contact       who to ask (a [contacts] name); defaults to [rules] notify
+#   lending_days  how long a delivered book stays on his shelf (default 14)
 # ---------------------------------------------------------------------------
 
 [[libby.cards]]
 label = "Parent 1 - Libby library"
 library = "yourlibbylibrary"
-card_name = "Library card"
-owner = "parent"
-enabled = false
-
-[[libby.cards]]
-label = "Parent 2 - Libby library"
-library = "yourlibbylibrary"
-card_name = "Library card 2"
-owner = "parent"
-priority = 20
+contact = "parent1"
 enabled = false

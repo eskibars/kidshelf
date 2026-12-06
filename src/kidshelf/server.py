@@ -8,21 +8,25 @@
   /opds/hold/<id>[/yes]      join the waiting list (confirm step)
   /opds/return/<card>/<id>[/yes]
   /opds/cancel/<card>/<id>[/yes]
+  /opds/ask/<id>[/yes]       ask a grown-up for a manual-delivery book (manual.py)
+  /deliver/<token>           grown-ups: send an .acsm (the token is the password)
 """
 
 from __future__ import annotations
 
 import base64
+import html
 import logging
 import secrets
 from urllib.parse import quote
 
-from fastapi import FastAPI, Request
-from fastapi.responses import PlainTextResponse, Response
+from fastapi import FastAPI, File, Form, Request, UploadFile
+from fastapi.responses import HTMLResponse, PlainTextResponse, Response
 
 from .catalog import Book, Catalog
 from .config import Config
 from .errors import LibraryError
+from .manual import DeliveryError
 from .opds import OPENSEARCH, Entry, Feed, message_feed, plain
 from .service import Shelf, ShelfError
 
@@ -41,11 +45,20 @@ def atom(feed: Feed) -> Response:
     return Response(feed.render(), media_type=ATOM_XML, headers={"Cache-Control": "no-store"})
 
 
-def book_entry(book: Book, *, have: set[str], loans_left: int) -> Entry:
+def book_entry(book: Book, *, have: set[str], loans_left: int, manual: bool = False,
+               asked: frozenset[str] = frozenset()) -> Entry:
     t = book.title
     lines = []
     if t.id in have:
         lines.append("You have this book.")
+    elif manual:
+        if t.id in asked:
+            lines.append("You asked a grown-up for this one.")
+        elif book.available:
+            lines.append("A grown-up can get this for you. Tap to ask.")
+        else:
+            wait = f" (about {book.wait_days} days)" if book.wait_days else ""
+            lines.append(f"Waiting list{wait}. Tap to ask a grown-up.")
     elif book.available:
         lines.append("Ready to borrow!")
         if loans_left <= 0:
@@ -63,6 +76,9 @@ def book_entry(book: Book, *, have: set[str], loans_left: int) -> Entry:
     e = Entry(f"urn:kidshelf:title:{t.id}", title, "\n".join(lines), t.author or None).cover(t.cover_url)
     if t.id in have:
         e.acsm(f"/opds/book/{t.id}.acsm", "Open")
+    elif manual:
+        if t.id not in asked:
+            e.nav(f"/opds/ask/{t.id}")
     elif book.available:
         if loans_left > 0:
             e.acsm(f"/opds/book/{t.id}.acsm", "Borrow")
@@ -81,7 +97,9 @@ def create_app(config: Config, shelf: Shelf, catalog: Catalog) -> FastAPI:
 
         @app.middleware("http")
         async def basic_auth(request: Request, call_next):  # type: ignore[no-untyped-def]
-            if request.url.path == "/healthz" or secrets.compare_digest(
+            # /deliver pages carry their own secret, so parents' phones need no password.
+            path = request.url.path
+            if path == "/healthz" or path.startswith("/deliver/") or secrets.compare_digest(
                 request.headers.get("authorization", ""), expected
             ):
                 return await call_next(request)
@@ -97,6 +115,16 @@ def create_app(config: Config, shelf: Shelf, catalog: Catalog) -> FastAPI:
         request.scope["method"] = "GET"
         r = await call_next(request)
         return Response(b"", status_code=r.status_code, headers=dict(r.headers))
+
+    manual = shelf.manual
+
+    if manual:
+        @app.middleware("http")
+        async def learn_address(request: Request, call_next):  # type: ignore[no-untyped-def]
+            """Links in notifications use the address the Kindle reached us at."""
+            if request.url.path.startswith("/opds"):
+                manual.links.learn(str(request.base_url))
+            return await call_next(request)
 
     def have_ids() -> set[str]:
         return {ln.title_id for ln in shelf.loans()}
@@ -134,8 +162,10 @@ def create_app(config: Config, shelf: Shelf, catalog: Catalog) -> FastAPI:
         feed = Feed(f"urn:kidshelf:{self_href}", title, self_href, kind="acquisition",
                     next_href=next_href)
         have, left = have_ids(), shelf.loans_left()
+        asked = frozenset(h.title_id for h in manual.all_holds()) if manual else frozenset()
         for b in books:
-            feed.add(book_entry(b, have=have, loans_left=left))
+            feed.add(book_entry(b, have=have, loans_left=left, manual=shelf.is_manual(b.id),
+                                asked=asked))
         if not books:
             feed.add(Entry("urn:kidshelf:empty", empty).nav("/opds"))
         return atom(feed)
@@ -171,7 +201,9 @@ def create_app(config: Config, shelf: Shelf, catalog: Catalog) -> FastAPI:
                 e.acsm(f"/opds/book/{ln.title_id}.acsm", "Open")
             feed.add(e)
         for h in holds:
-            if h.ready:
+            if h.note:
+                status = h.note
+            elif h.ready:
                 status = "Ready! It will appear in your books soon."
             elif h.position:
                 status = f"Waiting list: number {h.position}" + (
@@ -234,6 +266,59 @@ def create_app(config: Config, shelf: Shelf, catalog: Catalog) -> FastAPI:
     def hold_yes(title_id: str) -> Response:
         return act(f"/opds/hold/{title_id}/yes", "Waiting list", lambda: shelf.place_hold(title_id))
 
+    @app.get("/opds/ask/{title_id}")
+    def ask_confirm(title_id: str) -> Response:
+        return atom(message_feed(
+            f"/opds/ask/{title_id}", "Ask a grown-up",
+            "A grown-up gets this book for you. Send them a message asking for it? "
+            "It'll show up in My books when they send it.",
+            [("Yes, ask for it", f"/opds/ask/{title_id}/yes"), ("No, go back", "/opds")],
+        ))
+
+    @app.get("/opds/ask/{title_id}/yes")
+    def ask_yes(title_id: str) -> Response:
+        return act(f"/opds/ask/{title_id}/yes", "Asked a grown-up",
+                   lambda: shelf.place_hold(title_id))
+
+    # --- grown-ups: send an .acsm --------------------------------------------------
+
+    def check_token(token: str) -> None:
+        if not manual or not secrets.compare_digest(token.encode(), manual.token.encode()):
+            raise _NotFound()
+
+    @app.exception_handler(_NotFound)
+    def not_found(request: Request, exc: _NotFound) -> Response:
+        return PlainTextResponse("Not found", status_code=404)
+
+    @app.get("/deliver/{token}")
+    def deliver_page(token: str, r: str | None = None) -> Response:
+        check_token(token)
+        assert manual
+        return HTMLResponse(deliver_html(manual, token, highlight=r),
+                            headers={"Cache-Control": "no-store"})
+
+    @app.post("/deliver/{token}")
+    async def deliver_upload(token: str, file: UploadFile = File(...), r: str = Form(""),
+                             due: str = Form("")) -> Response:
+        check_token(token)
+        assert manual
+        data = await file.read(MAX_UPLOAD + 1)
+        try:
+            if len(data) > MAX_UPLOAD:
+                raise DeliveryError("That file is too big to be an .acsm.")
+            d = manual.deliver(data, request_id=r or None, due=due or None, source="upload",
+                               filename=file.filename)
+        except (DeliveryError, ValueError) as e:
+            body = f"<p class=err>{html.escape(str(e))}</p>"
+            return HTMLResponse(page("Couldn't send that", body, back=f"/deliver/{token}"),
+                                status_code=400)
+        extra = "" if d.requested else " (it didn't match a request, so it's added as a new book)"
+        body = (f"<p><b>{html.escape(d.item['title'])}</b> is on his shelf{extra}. "
+                f"Due back {html.escape(d.item['due'])}.</p>"
+                "<p>He'll find it in <i>My books</i> on the Kindle. Open it within a few hours: "
+                ".acsm files expire.</p>")
+        return HTMLResponse(page("Sent!", body, back=f"/deliver/{token}"))
+
     @app.get("/opds/return")
     def return_list() -> Response:
         feed = Feed("urn:kidshelf:return", "Return which book?", "/opds/return")
@@ -281,3 +366,64 @@ def create_app(config: Config, shelf: Shelf, catalog: Catalog) -> FastAPI:
                    lambda: shelf.cancel_hold(card_id, title_id))
 
     return app
+
+
+# --- the grown-ups' upload page (plain HTML, for phones) -------------------------------
+
+MAX_UPLOAD = 256 * 1024
+
+
+class _NotFound(Exception):
+    pass
+
+
+STYLE = """
+body{font:16px/1.4 system-ui,sans-serif;max-width:34em;margin:1em auto;padding:0 1em;color:#222}
+h1{font-size:1.4em} .req{border:1px solid #ccc;border-radius:8px;padding:.8em;margin:.8em 0}
+.hl{border-color:#c33;border-width:2px} .muted{color:#666;font-size:.9em} .err{color:#b00}
+button{font-size:1em;padding:.4em 1em;margin-top:.4em} input[type=file]{margin:.4em 0;max-width:100%}
+"""
+
+
+def page(title: str, body: str, back: str | None = None) -> str:
+    link = f'<p><a href="{html.escape(back)}">Back</a></p>' if back else ""
+    return (f"<!doctype html><html><head><meta charset=utf-8>"
+            f'<meta name=viewport content="width=device-width,initial-scale=1">'
+            f"<title>{html.escape(title)}</title><style>{STYLE}</style></head>"
+            f"<body><h1>{html.escape(title)}</h1>{body}{link}</body></html>")
+
+
+def _upload_form(token: str, request_id: str = "", label: str = "Send") -> str:
+    return (f'<form method=post action="/deliver/{html.escape(token)}" enctype="multipart/form-data">'
+            f'<input type=hidden name=r value="{html.escape(request_id)}">'
+            f'<input type=file name=file accept=".acsm,application/vnd.adobe.adept+xml" required><br>'
+            f'<span class=muted>Due back (optional):</span> <input type=date name=due><br>'
+            f"<button>{html.escape(label)}</button></form>")
+
+
+def deliver_html(manual, token: str, highlight: str | None = None) -> str:  # type: ignore[no-untyped-def]
+    parts = ["<p>Borrow the book in the library app, download its <b>.acsm</b> file, "
+             "and send it here. It goes straight to his shelf.</p>"]
+    pending = manual.pending()
+    if pending:
+        parts.append("<h2>He's asked for</h2>")
+    for item in pending:
+        svc = manual.services.get(item.get("service", ""))
+        links = ""
+        if svc and item.get("library_key"):
+            lib = svc.library(item["library_key"])
+            links = " ".join(f'<a href="{html.escape(link.url)}">{html.escape(link.label)}</a>'
+                             for link in svc.title_links(lib, item["title_id"]))
+        status = ("Needs sending again (the last copy expired)" if item.get("resend") else
+                  "Available now" if item.get("available") else "Waiting list")
+        hl = " hl" if item["id"] == highlight else ""
+        parts.append(
+            f'<div class="req{hl}"><b>{html.escape(item["title"])}</b>'
+            f'<div class=muted>{html.escape(status)} at {html.escape(item.get("library", ""))}, '
+            f'on {html.escape(item.get("card_label", ""))}. {links}</div>'
+            + (f"<p class=muted>{html.escape(svc.how_to)}</p>" if svc else "")
+            + _upload_form(token, item["id"]) + "</div>")
+    parts.append("<h2>Send another book</h2><div class=req>"
+                 "<p class=muted>Matched to a request by title, or added as a new book.</p>"
+                 + _upload_form(token) + "</div>")
+    return page("Send a book to the Kindle", "".join(parts))

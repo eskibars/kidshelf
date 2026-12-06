@@ -12,7 +12,7 @@ MAR, BAY = LIBS["uslibrary"]["websiteId"], LIBS["eastsidelibrary"]["websiteId"]
 
 
 def setup(tmp_path: Path, cards_cfg, account_cards):
-    cfg = parse({"libby": {"cards": cards_cfg}})
+    cfg = parse({"libby": {"cards": [{**c, "mode": "auto"} for c in cards_cfg]}})
     libby = FakeLibby()
     libby.cards = account_cards  # as if `kidshelf pair` copied the account
     state = State(tmp_path / "s.json")

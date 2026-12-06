@@ -11,6 +11,9 @@
   kidshelf bb-fields                    BorrowBox: show the field names (not
                                         values) of your loans, to check parsing
   kidshelf serve                        run the OPDS server for KOReader
+  kidshelf deliver-link                 the page where grown-ups send .acsm files
+                                        (for manual cards; also linked from requests)
+  kidshelf notify-test [contact]        send a test message to a contact
   kidshelf map "<label>" <card_id>      tie a label to a Libby card id by hand
 """
 
@@ -30,7 +33,8 @@ from .config import Config, ConfigError, load
 from .errors import LibraryError
 from .libby import Libby, LibbyError
 from .libbyprovider import LibbyProvider, OverDriveSource
-from .notify import Notifier
+from .manual import LibbyService, Links, ManualProvider
+from .notify import Contact, Message, Notifier, make_channel
 from .overdrive import OverDrive
 from .service import Provider, Shelf
 from .state import State
@@ -49,6 +53,7 @@ class App:
     od: OverDrive | None = None
     accounts: LibbyAccounts | None = None
     borrowbox: BorrowBoxCards | None = None
+    manual: ManualProvider | None = None
 
     def need_libby(self) -> tuple[Libby, LibbyAccounts]:
         if not (self.libby and self.accounts):
@@ -56,14 +61,23 @@ class App:
         return self.libby, self.accounts
 
 
+def make_notifier(config: Config) -> Notifier:
+    contacts = {
+        name: Contact(name, [make_channel(kind, value, config.smtp) for kind, value in c.channels])
+        for name, c in config.contacts.items()
+    }
+    return Notifier(contacts, activity=config.rules.notify)
+
+
 def build(config_path: Path, state_path: Path) -> App:
     config = load(config_path)
     state = State(state_path)
+    notifier = make_notifier(config)
     providers: list[Provider] = []
     sources: list[Source] = []
-    libby = od = accounts = borrowbox = None
+    libby = od = accounts = borrowbox = manual = None
 
-    if config.cards_for("libby"):
+    if config.auto_cards("libby"):
         def save_identity(identity: str | None) -> None:
             state.libby_identity = identity
 
@@ -73,15 +87,32 @@ def build(config_path: Path, state_path: Path) -> App:
         providers.append(LibbyProvider(accounts, libby))
         sources.append(OverDriveSource(od, accounts.libraries, config.rules))
 
-    if config.cards_for("borrowbox"):
+    if config.auto_cards("borrowbox"):
         bb_source = BorrowBoxSource(config, config.rules)
         borrowbox = BorrowBoxCards(config, state, bb_source)
         providers.append(borrowbox)
         sources.append(bb_source)
 
+    manual_cards = config.manual_cards()
+    if manual_cards:
+        od = od or OverDrive()
+        libby_service = LibbyService(od)
+        manual = ManualProvider(config, state, notifier, {"libby": libby_service},
+                                Links(config.server.public_url), state_path.parent / "acsm")
+
+        def manual_libraries() -> list:
+            seen = {}
+            for c in manual.cards:  # type: ignore[union-attr]
+                lib = libby_service.library(c.library)
+                seen.setdefault(lib.website_id, lib)
+            return list(seen.values())
+
+        providers.append(manual)
+        sources.append(OverDriveSource(od, manual_libraries, config.rules))
+
     catalog = Catalog(sources, config.rules)
-    shelf = Shelf(providers, config.rules, Notifier(config.rules.notify_url), state)
-    return App(config, state, catalog, shelf, libby, od, accounts, borrowbox)
+    shelf = Shelf(providers, config.rules, notifier, state)
+    return App(config, state, catalog, shelf, libby, od, accounts, borrowbox, manual)
 
 
 def cmd_find_library(args: argparse.Namespace) -> None:
@@ -107,7 +138,10 @@ def print_link_results(app: App, relink: bool = False) -> None:
                 print("     add the card in your Libby app, then `kidshelf pair` with a new code.")
     if app.borrowbox:
         print_borrowbox_cards(app.borrowbox)
-    if not app.accounts and not app.borrowbox:
+    if app.manual:
+        print(f"  {len(app.manual.cards)} manual card(s): nothing to sign in to "
+              "(try `kidshelf notify-test`).")
+    if not app.accounts and not app.borrowbox and not app.manual:
         sys.exit("No enabled cards in config.")
 
 
@@ -138,6 +172,11 @@ def cmd_link(app: App, args: argparse.Namespace) -> None:
 
 
 def cmd_status(app: App, _: argparse.Namespace) -> None:
+    if app.manual:
+        print("Manual cards (a grown-up borrows; kidshelf delivers):")
+        for c in app.manual.cards:
+            who = app.config.contact_for(c) or "nobody!"
+            print(f"  {c.label:<32} {c.provider:<9} asks {who}")
     if app.accounts:
         sync = app.accounts.sync(force=True)
         by_id = {str(c["cardId"]): c for c in sync.get("cards", [])}
@@ -273,8 +312,50 @@ def cmd_serve(app: App, args: argparse.Namespace) -> None:
     lan_ip = local_ip()
     print(f"kidshelf serving on {host}:{port}")
     print(f"In KOReader: Search > OPDS catalog > + > URL  http://{lan_ip}:{port}/opds")
-    uvicorn.run(create_app(app.config, app.shelf, app.catalog), host=host, port=port,
-                log_level="info")
+    intakes = []
+    if app.manual:
+        from . import intake
+
+        def failed(name: str, why: str) -> None:
+            app.shelf.notifier.send("Couldn't deliver a book", f"{name}: {why}")
+
+        intakes = intake.from_config(app.config, app.manual.deliver, failed)
+        for i in intakes:
+            i.start()
+            print(f"Watching for .acsm files: {i.name}")
+        print("Grown-ups send books at: kidshelf deliver-link")
+    try:
+        uvicorn.run(create_app(app.config, app.shelf, app.catalog), host=host, port=port,
+                    log_level="info")
+    finally:
+        for i in intakes:
+            i.stop()
+
+
+def cmd_deliver_link(app: App, _: argparse.Namespace) -> None:
+    if not app.manual:
+        sys.exit("No manual cards in config: nothing to deliver.")
+    path = app.manual.deliver_path()
+    base = app.config.server.public_url or f"http://{local_ip()}:{app.config.server.port}"
+    print(f"{base}{path}")
+    if not app.config.server.public_url:
+        print("(Guessing the address. In Docker, use the host's address, or set "
+              "[server] public_url.)")
+    print("Anyone with this link can put books on his shelf: keep it to grown-ups.")
+
+
+def cmd_notify_test(app: App, args: argparse.Namespace) -> None:
+    names = [args.contact] if args.contact else list(app.config.contacts)
+    if not names:
+        sys.exit("No [contacts] in config.")
+    notifier = app.shelf.notifier
+    notifier.background = False
+    for name in names:
+        if name not in app.config.contacts:
+            sys.exit(f"No [contacts.{name}] in config.")
+        kinds = ", ".join(k for k, _ in app.config.contacts[name].channels)
+        notifier.tell(name, Message("kidshelf test", f"Test message for {name} via {kinds}."))
+        print(f"sent to {name} ({kinds}); failures show above as warnings")
 
 
 def main() -> None:
@@ -295,6 +376,9 @@ def main() -> None:
     m.add_argument("label")
     m.add_argument("card_id")
     sub.add_parser("bb-fields", help="BorrowBox loan field names, to check parsing")
+    sub.add_parser("deliver-link", help="the page where grown-ups send .acsm files")
+    nt = sub.add_parser("notify-test", help="send a test message")
+    nt.add_argument("contact", nargs="?")
     s = sub.add_parser("serve")
     s.add_argument("--host")
     s.add_argument("--port", type=int)
@@ -309,7 +393,8 @@ def main() -> None:
     try:
         app = build(args.config, args.state)
         {"link": cmd_link, "status": cmd_status, "pair": cmd_pair, "map": cmd_map,
-         "serve": cmd_serve, "bb-fields": cmd_bb_fields}[args.cmd](app, args)
+         "serve": cmd_serve, "bb-fields": cmd_bb_fields, "deliver-link": cmd_deliver_link,
+         "notify-test": cmd_notify_test}[args.cmd](app, args)
     except ConfigError as e:
         sys.exit(f"Config problem: {e}")
     except LibbyError as e:

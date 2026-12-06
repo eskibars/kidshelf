@@ -11,7 +11,8 @@ Kindle: KOReader's built-in OPDS catalog browser
 kidshelf server (home machine, LAN)
    ├─ merged catalog over every library you have a card for (public search:
    │  BorrowBox, and OverDrive for Libby libraries)
-   ├─ providers: BorrowBox (each card signs in with number + PIN); Libby (paused)
+   ├─ providers: BorrowBox (each card signs in with number + PIN);
+   │  Libby (manual: a grown-up borrows in Libby and sends kidshelf the .acsm)
    ├─ picks which card to borrow on (kid cards first, then priority)
    ├─ rules, across all providers: audience filter, loan/hold caps, notifications
    ▼
@@ -45,9 +46,43 @@ or when a session expires. The state file (`.state/kidshelf.json`, gitignored,
 mode 600) only records which loans and holds kidshelf made, so it can tell his
 books from yours on shared cards.
 
-Libby cards (`[[libby.cards]]`) are paused; leave them `enabled = false`. See
-"Libby account access: blocked" below. The pairing flow (`kidshelf pair`) is
-still in the code for when that changes.
+### Libby: a grown-up borrows, kidshelf delivers
+
+Libby won't let kidshelf borrow (see "Libby account access: blocked" below), so
+Libby cards default to `mode = "manual"`:
+
+1. He finds a book in kidshelf's catalog (Libby libraries are searched through
+   OverDrive's public catalog) and taps **Ask a grown-up**.
+2. The card's `contact` gets a message with a link to the book at the library
+   and a link back to kidshelf.
+3. You borrow it in Libby (or place a hold), then **Shelf → Manage Loan → Read
+   With… → Other Options → EPUB**. That downloads an `.acsm` file.
+4. Send it to kidshelf: open the link from the message and upload the file, or
+   drop it in the `[delivery] folder`. It shows up in his **My books**.
+
+Libby is only ever used by you, in the real app, so kidshelf never touches the
+Libby account.
+
+- **Matching:** Libby names the file after the title id (`GameOn_1113161.acsm`),
+  so uploads match their request exactly. Otherwise kidshelf matches by title,
+  and a book you send without a request is just added to his shelf.
+- **Expiry:** an `.acsm` expires a few hours after download. If he opens it too
+  late, kidshelf asks you to send it again.
+- **Returning:** when he returns a book, kidshelf asks you to return it in Libby.
+  A book leaves his shelf by itself after the card's `lending_days`.
+- **Pluggable:** who gets messaged (`[contacts]`: ntfy, webhook, email) and how
+  files arrive (upload page, watched folder) are both pluggable. See `notify.py`
+  and `intake.py`. Manual delivery for another service needs a `Service` adapter
+  in `manual.py`.
+
+```bash
+uv run kidshelf notify-test      # check every contact gets a message
+uv run kidshelf deliver-link     # the upload page (keep it to grown-ups)
+```
+
+The upload page's link contains a secret token, so it works without the server's
+basic-auth password, which keeps it easy to open on a phone. Anyone with the link
+can put books on his shelf, but nothing else.
 
 ### Running it on a home server
 
@@ -95,7 +130,8 @@ because KOReader follows every tap with a plain GET.
   kidshelf borrowed plus everything on `owner = "kid"` cards. At the cap, Borrow
   buttons disappear and he's told to return one first.
 - Parents' own loans on shared cards are invisible to him and can't be returned by him.
-- `notify_url`: an [ntfy](https://ntfy.sh) topic; you get a push for each borrow, hold and return.
+- `notify`: a `[contacts]` name that hears about each borrow, hold and return
+  (`notify_url` is the old one-line form: an [ntfy](https://ntfy.sh) topic).
 
 ## Code
 
@@ -107,7 +143,9 @@ because KOReader follows every tap with a plain GET.
 | `borrowbox.py` | BorrowBox web API client: search, sign-in, loans, checkout, return, `.acsm` |
 | `bbprovider.py` | BorrowBox cards as a provider (card choice, reservations) and catalog source |
 | `overdrive.py` | OverDrive public catalog API: search, availability, library lookup |
-| `libby.py`, `accounts.py`, `libbyprovider.py` | private Libby API, card linking/choice, Libby as a provider |
+| `manual.py` | manual delivery: requests, `.acsm` uploads, Libby as a `Service` |
+| `notify.py`, `intake.py` | pluggable notification channels; pluggable ways `.acsm` files arrive |
+| `libby.py`, `accounts.py`, `libbyprovider.py` | private Libby API (`mode = "auto"`, blocked), OverDrive catalog source |
 | `model.py`, `errors.py` | shared `Library`/`Loan`/`Hold` and errors |
 | `opds.py`, `server.py` | OPDS feeds for KOReader |
 | `cli.py` | `kidshelf` command |
@@ -177,8 +215,16 @@ Every children's eBook at all three BorrowBox libraries surveyed is
 Pairing works up to the last step: the code is accepted and the blessing is issued.
 Then `POST chip/clone` returns 403 `missing_chip`. The Libby web app signs every
 request with obfuscated code (`obf/shib.js`), and kidshelf won't reverse-engineer
-that. The public catalog search still works. The way forward is a headless
-browser driving the real libbyapp.com.
+that. The public catalog search still works.
+
+A headless browser driving the real libbyapp.com doesn't get around this either
+(`scripts/libby_browser_spike.py`, tested 2026-12-06). The saved session
+signs in, and the app's own account sync and book data load. The clicks through
+Manage Loan → Read With → EPUB work. But the `.acsm` request itself returns 403
+with OverDrive's private-API notice. OverDrive blocks automated browsers at the
+download step, and kidshelf won't try to hide that it's automated. What's left
+for Libby is manual: a parent downloads the `.acsm` in the real app and kidshelf
+delivers it.
 
 ### End-to-end test: passed
 
@@ -205,4 +251,8 @@ fetches a fresh one on every download rather than storing them.
       loan (fresh `.acsm` over Wi-Fi) and search all work. KOReader sends HEAD
       before each GET; the server answers it for pages (never for borrow/confirm links).
 - [ ] A first new borrow, an early return and a waiting list, done from the Kindle.
-- [ ] Libby account access via a headless browser (blocked on request signing, see above).
+- [x] Libby account access via a headless browser: tried, blocked at the `.acsm` step (see above).
+- [x] Libby manual delivery: requests, contacts (ntfy/webhook/email), upload page and
+      watched folder. Tested with fakes, plus an end-to-end run against the live public
+      catalog with a real Libby `.acsm`.
+- [ ] Manual delivery on the Kindle: a real request, upload from a phone, open.

@@ -27,7 +27,11 @@ class ShelfError(Exception):
 
 
 class Provider(Protocol):
-    """One lending service (Libby, BorrowBox) across all its configured cards."""
+    """One lending service (Libby, BorrowBox) across all its configured cards.
+
+    A provider with `manual = True` (manual.py) can't borrow by itself: "holds" are
+    requests to a grown-up, and loans are .acsm files a grown-up sent.
+    """
 
     name: str
 
@@ -60,6 +64,17 @@ class Shelf:
         self.notifier = notifier
         self.state = state
         self._lock = threading.Lock()  # one borrow/hold/return at a time
+
+    def is_manual(self, title_id: str) -> bool:
+        try:
+            return bool(getattr(self.provider_for(title_id), "manual", False))
+        except ShelfError:
+            return False
+
+    @property
+    def manual(self):  # type: ignore[no-untyped-def]
+        """The manual-delivery provider, if any cards use it."""
+        return next((p for p in self.providers if getattr(p, "manual", False)), None)
 
     def provider_for(self, title_id: str) -> Provider:
         for p in self.providers:
@@ -110,6 +125,12 @@ class Shelf:
                 if not self._his("loans", loan):
                     raise ShelfError("A grown-up already has this one borrowed.")
             else:
+                if getattr(p, "manual", False):
+                    if p.find_hold(title_id):
+                        raise ShelfError("You've asked a grown-up for this one. "
+                                         "It'll show up in My books when they send it.")
+                    raise ShelfError(
+                        'A grown-up gets this one for you. Tap the book and choose "Ask a grown-up".')
                 if self.loans_left() <= 0:
                     raise ShelfError(
                         f"You already have {self.rules.max_loans} books. Return one to borrow another."
@@ -129,7 +150,9 @@ class Shelf:
                 raise ShelfError("This book can't be read on your Kindle.")
             try:
                 acsm = p.acsm(loan)
-            except (LibraryError, Refused) as e:
+            except Refused as e:
+                raise ShelfError(str(e))
+            except LibraryError as e:
                 log.error("fulfil failed for %s on %s: %s", title_id, loan.card_label, e)
                 raise ShelfError("The library didn't send the book. Try again in a minute.")
 
@@ -159,6 +182,8 @@ class Shelf:
             self.state.record("holds", hold.card_id, title_id,
                               {"title": hold.title, "card": hold.card_label, "at": _now()})
             p.invalidate()
+        if hasattr(p, "hold_message"):  # manual: the grown-up already got the request
+            return p.hold_message(hold, wait)  # type: ignore[attr-defined]
         self.notifier.send(f"Hold: {hold.title}",
                            f"On {hold.card_label}. Estimated wait {wait} days.")
         return f"You're on the waiting list for {hold.title}." + (
@@ -177,7 +202,8 @@ class Shelf:
                 raise ShelfError(str(e))
             self.state.forget("loans", card_id, title_id)
             p.invalidate()
-        self.notifier.send(f"Returned: {loan.title}", f"From {loan.card_label}.")
+        if not getattr(p, "manual", False):  # manual already asked a grown-up to return it
+            self.notifier.send(f"Returned: {loan.title}", f"From {loan.card_label}.")
         return f"{loan.title} is returned."
 
     def cancel_hold(self, card_id: str, title_id: str) -> str:

@@ -108,6 +108,11 @@ class FakeOverDrive:
         self.avail[(key, title_id)] = {"isOwned": True, "isAvailable": available,
                                        "isHoldable": True, "estimatedWaitDays": wait}
 
+    def media(self, key: str, title_id: str) -> Title | None:
+        if (key, title_id) not in self.avail:
+            return None
+        return title(title_id, f"Book {title_id}")
+
     def search(self, key: str, query: str = "", **kw: Any):  # type: ignore[no-untyped-def]
         self.search_calls.append((key, {"query": query, **kw}))
         titles = self.results.get(key, [])

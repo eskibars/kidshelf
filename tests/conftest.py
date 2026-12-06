@@ -23,11 +23,11 @@ CONFIG = {
     "rules": {"maturity": ["juvenile"], "max_loans": 3, "max_holds": 2},
     "libby": {
         "cards": [
-            {"label": "Kid - Northside", "library": "northsidelib", "card_number": "K1", "pin": "1", "owner": "kid"},
-            {"label": "P1 - USLib", "library": "uslibrary", "card_number": "M1", "pin": "1", "ils": "uslibrary"},
+            {"label": "Kid - Northside", "library": "northsidelib", "card_number": "K1", "pin": "1", "owner": "kid", "mode": "auto"},
+            {"label": "P1 - USLib", "library": "uslibrary", "card_number": "M1", "pin": "1", "ils": "uslibrary", "mode": "auto"},
             {"label": "P2 - USLib", "library": "uslibrary", "card_number": "M2", "pin": "1", "ils": "uslibrary",
-             "priority": 20},
-            {"label": "P1 - Eastside", "library": "eastsidelibrary", "card_number": "B1", "pin": "1"},
+             "priority": 20, "mode": "auto"},
+            {"label": "P1 - Eastside", "library": "eastsidelibrary", "card_number": "B1", "pin": "1", "mode": "auto"},
         ]
     },
 }

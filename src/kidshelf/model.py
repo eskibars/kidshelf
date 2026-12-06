@@ -24,7 +24,7 @@ class Loan:
     due: str  # ISO date
     card_label: str
     readable: bool  # can be opened in KOReader (Adobe or DRM-free)
-    kid_card: bool = False  # on an owner = "kid" card: always counts as his
+    kid_card: bool = False  # always counts as his (on a kid card, or delivered for him)
     library: str = ""
     ref: Any = None  # provider's own handle (e.g. BorrowBox loan id)
 
@@ -43,3 +43,4 @@ class Hold:
     kid_card: bool = False
     library: str = ""
     ref: Any = None
+    note: str | None = None  # status in plain words, when position/wait don't say it

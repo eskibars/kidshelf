@@ -24,6 +24,7 @@ class State:
         self.data["libby"].setdefault("cards", {})
         self.data.setdefault("loans", {})
         self.data.setdefault("holds", {})
+        self.data.setdefault("manual", {"items": {}})
 
     def save(self) -> None:
         with self.lock:
@@ -57,6 +58,14 @@ class State:
             else:
                 self.data["libby"]["cards"][label] = card_id
             self.save()
+
+    # Manual requests and deliveries (manual.py) --------------------------
+
+    @property
+    def manual(self) -> dict[str, Any]:
+        """{"token": upload-page secret, "items": {item_id: {...}}}. Mutate under
+        `lock`, then save()."""
+        return self.data["manual"]
 
     # Loans/holds kidshelf made -------------------------------------------
 

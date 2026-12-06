@@ -1,0 +1,17 @@
+[project]
+name = "kidshelf"
+version = "0.1.0"
+description = "Let a kid search and borrow library ebooks from a jailbroken Kindle running KOReader"
+requires-python = ">=3.12"
+dependencies = ["httpx>=0.27", "fastapi>=0.115", "uvicorn>=0.30"]
+
+[project.scripts]
+kidshelf = "kidshelf.cli:main"
+kidshelf-spike = "kidshelf.spike:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[dependency-groups]
+dev = ["pytest>=8"]

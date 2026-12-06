@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+# Libby identity token and downloaded loan files: never commit
+.state/
+downloads/
+config.toml

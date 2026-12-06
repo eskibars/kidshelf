@@ -1,0 +1,83 @@
+# kidshelf configuration. Copy to config.toml (gitignored) and fill in.
+
+[server]
+host = "0.0.0.0"
+port = 8765
+# Optional HTTP basic auth. Enter the same values in KOReader's OPDS catalog settings.
+# username = "kid"
+# password = "change-me"
+
+[rules]
+# Which audiences he can see: "juvenile", "youngadult", "generalcontent".
+maturity = ["juvenile"]
+# Cap on books on his shelf at once (across all cards).
+max_loans = 5
+# Cap on waiting-list holds.
+max_holds = 5
+# Optional ntfy.sh (or self-hosted ntfy) topic: you get a phone push for each borrow/hold/return.
+# notify_url = "https://ntfy.sh/pick-a-long-random-topic-name"
+
+# ---------------------------------------------------------------------------
+# BorrowBox cards: one [[borrowbox.cards]] block per card, as many as you like.
+# BorrowBox has no pairing, so each card signs in with its number + PIN.
+#
+#   label        unique name, shown in notifications and on the Kindle
+#   library      the BorrowBox subdomain: "yourlibrary" for yourlibrary.borrowbox.com
+#   card_number  library card number (what you type into BorrowBox)
+#   pin          PIN / password (`password = "..."` works too), or pin_env = "ENV_VAR_NAME"
+#   owner        "kid" or "parent". Kid cards are used first; everything on a kid card
+#                counts as his. Parents' own loans stay invisible to him.
+#   priority     lower is tried first among cards with the same owner (default 10)
+#   enabled      set false to keep a card configured but unused
+#
+# Check sign-in with:  uv run kidshelf link
+# ---------------------------------------------------------------------------
+
+[[borrowbox.cards]]
+label = "Main library"
+library = "yourlibrary"
+card_number = "REPLACE_ME"
+pin = "REPLACE_ME"
+owner = "parent"
+
+[[borrowbox.cards]]
+label = "Second library"
+library = "anotherlibrary"
+card_number = "REPLACE_ME"
+pin = "REPLACE_ME"
+owner = "parent"
+priority = 20
+
+# His own card:
+# [[borrowbox.cards]]
+# label = "Kid - Main library"
+# library = "yourlibrary"
+# card_number = "REPLACE_ME"
+# pin_env = "KIDSHELF_KID_PIN"
+# owner = "kid"
+
+# ---------------------------------------------------------------------------
+# Libby / OverDrive cards. PAUSED: Libby's account API now needs request signing
+# that kidshelf doesn't do, so pairing can't finish (see README). Leave these
+# disabled; a headless-browser Libby provider may come later.
+#
+#   label, owner, priority, enabled: as above
+#   library    library key (find with `uv run kidshelf find-library "suburb"`)
+#   card_name  the card's name in Libby, when the account has several cards at one library
+#   card_number / pin / ils: sign a card in by number instead of pairing
+# ---------------------------------------------------------------------------
+
+[[libby.cards]]
+label = "Parent 1 - Libby library"
+library = "yourlibbylibrary"
+card_name = "Library card"
+owner = "parent"
+enabled = false
+
+[[libby.cards]]
+label = "Parent 2 - Libby library"
+library = "yourlibbylibrary"
+card_name = "Library card 2"
+owner = "parent"
+priority = 20
+enabled = false

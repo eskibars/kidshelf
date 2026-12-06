@@ -1,0 +1,9 @@
+.venv
+.state
+downloads
+config.toml
+tests
+.git
+**/__pycache__
+.pytest_cache
+.ruff_cache

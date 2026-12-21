@@ -26,6 +26,8 @@ ADOBE_FORMATS = ("ebook-epub-adobe", "ebook-pdf-adobe")
 OPEN_FORMATS = ("ebook-epub-open", "ebook-pdf-open")
 KOREADER_FORMATS = ADOBE_FORMATS + OPEN_FORMATS
 
+SEARCH_TIMEOUT = 10.0  # seconds; KOReader has given up by then anyway
+
 COMICS_SUBJECT = "12"  # "Comic and Graphic Books"
 
 
@@ -89,8 +91,8 @@ class OverDrive:
             follow_redirects=True,
         )
 
-    def _get(self, url: str, params: dict[str, Any] | None = None) -> Any:
-        r = self.http.get(url, params={"x-client-id": "dewey", **(params or {})})
+    def _get(self, url: str, params: dict[str, Any] | None = None, **kw: Any) -> Any:
+        r = self.http.get(url, params={"x-client-id": "dewey", **(params or {})}, **kw)
         r.raise_for_status()
         return r.json()
 
@@ -139,7 +141,7 @@ class OverDrive:
             params["format"] = ",".join(formats)
         if only_available:
             params["showOnlyAvailable"] = "true"
-        data = self._get(THUNDER + f"libraries/{library_key}/media", params)
+        data = self._get(THUNDER + f"libraries/{library_key}/media", params, timeout=SEARCH_TIMEOUT)
         return [Title.from_api(m) for m in data.get("items", [])], data
 
     def availability(self, library_key: str, title_id: str) -> dict[str, Any] | None:

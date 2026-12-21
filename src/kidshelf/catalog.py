@@ -5,12 +5,18 @@ KOReader-readable formats), then results are interleaved and de-duplicated.
 Title ids are global within a provider (OverDrive ids; BorrowBox product ids,
 prefixed "bb-"), so the same book at two libraries merges into one entry that
 remembers where it can be borrowed.
+
+KOReader gives up on a page after 10 seconds of silence, so a page is built from
+whichever libraries answered within DEADLINE. Slower ones keep going in the
+background and their answer is kept for a few minutes, ready for a retry.
 """
 
 from __future__ import annotations
 
 import logging
-from concurrent.futures import ThreadPoolExecutor
+import threading
+import time
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -21,6 +27,9 @@ from .overdrive import Title
 log = logging.getLogger(__name__)
 
 PER_LIBRARY_PAGE = 20
+DEADLINE = 6.0  # seconds; KOReader's own limit is 10 (socketutil.LARGE_BLOCK_TIMEOUT)
+KEEP = 180.0  # seconds a library's answer is reused (going back, retrying)
+KEEP_MAX = 200
 SHELF_NAMES = ("comics-popular", "comics-new", "all-popular")
 
 
@@ -71,34 +80,81 @@ class Page:
     books: list[Book]
     has_more: bool
     total: int  # sum over libraries, before de-duplication
+    missed: list[str] = field(default_factory=list)  # libraries that failed or were too slow
 
 
 class Catalog:
-    def __init__(self, sources: list[Source], rules: Rules) -> None:
+    def __init__(self, sources: list[Source], rules: Rules, deadline: float = DEADLINE) -> None:
         self.sources = sources
         self.rules = rules
+        self.deadline = deadline
+        self._pool = ThreadPoolExecutor(max_workers=16, thread_name_prefix="catalog")
+        self._answers: dict[tuple, tuple[float, Future]] = {}
+        self._lock = threading.Lock()
 
-    def _fan_out(self, *, query: str = "", shelf: str | None = None,
-                 page: int = 1) -> list[tuple[Library, list[Title], int]]:
-        jobs = [(src, lib) for src in self.sources for lib in src.libraries()]
-        if not jobs:
-            return []
-
-        def one(job: tuple[Source, Library]) -> tuple[Library, list[Title], int]:
-            src, lib = job
+    def warm(self) -> None:
+        """Look up every library's details, so the first search doesn't have to."""
+        for src in self.sources:
             try:
-                titles, total = src.search(lib, query=query, shelf=shelf, page=page,
-                                           per_page=PER_LIBRARY_PAGE)
-                return lib, titles, total
-            except Exception as e:  # one library down shouldn't break the shelf
-                log.warning("search at %s (%s) failed: %s", lib.key, src.name, e)
-                return lib, [], 0
+                src.libraries()
+            except Exception as e:
+                log.warning("couldn't look up %s libraries: %s", src.name, e)
 
-        with ThreadPoolExecutor(max_workers=min(8, len(jobs))) as pool:
-            return list(pool.map(one, jobs))
+    def _ask(self, src: Source, lib: Library, query: str, shelf: str | None,
+             page: int) -> Future:
+        """One library's answer: a recent one, one already on its way, or a new request."""
+        key = (src.name, lib.key, query.lower(), shelf, page)
+        now = time.monotonic()
+        with self._lock:
+            for k in [k for k, (at, f) in self._answers.items()
+                      if f.done() and (now - at > KEEP or f.exception())]:
+                del self._answers[k]
+            while len(self._answers) >= KEEP_MAX:
+                del self._answers[next(iter(self._answers))]
+            if key in self._answers:
+                return self._answers[key][1]
+            fut = self._pool.submit(src.search, lib, query=query, shelf=shelf, page=page,
+                                    per_page=PER_LIBRARY_PAGE)
+            self._answers[key] = (now, fut)
+            return fut
 
-    def _merge(self, results: list[tuple[Library, list[Title], int]], page: int,
-               available_first: bool) -> Page:
+    def _fan_out(self, *, query: str = "", shelf: str | None = None, page: int = 1,
+                 ) -> tuple[list[tuple[Library, list[Title], int]], list[str]]:
+        """(answers in library order, names of libraries that failed or were too slow)"""
+        start = time.monotonic()
+        missed: list[str] = []
+
+        def collect(jobs: list[tuple[str, Future]]) -> list:
+            """Each job's result in order; None (and noted in `missed`) without one in time."""
+            left = max(0.0, self.deadline - (time.monotonic() - start))
+            done, _ = wait([f for _, f in jobs], timeout=left)
+            out = []
+            for name, f in jobs:
+                if f not in done:
+                    log.warning("%s hasn't answered after %.1fs; leaving it out", name, self.deadline)
+                elif f.exception():  # one library down shouldn't break the shelf
+                    log.warning("search at %s failed: %s", name, f.exception())
+                else:
+                    out.append(f.result())
+                    continue
+                out.append(None)
+                missed.append(name)
+            return out
+
+        def tagged(src: Source) -> list[tuple[Source, Library]]:
+            return [(src, lib) for lib in src.libraries()]
+
+        found = collect([(src.name, self._pool.submit(tagged, src)) for src in self.sources])
+        pairs = [pair for group in found if group for pair in group]
+        answers = collect([(lib.name, self._ask(src, lib, query, shelf, page)) for src, lib in pairs])
+        results = [(lib, *answer) for (_, lib), answer in zip(pairs, answers) if answer is not None]
+        log.info("%s page %d: %d of %d libraries in %.1fs", shelf or "search", page,
+                 len(results), len(pairs), time.monotonic() - start)
+        return results, missed
+
+    def _merge(self, answers: tuple[list[tuple[Library, list[Title], int]], list[str]],
+               page: int, available_first: bool) -> Page:
+        results, missed = answers
         books: dict[str, Book] = {}
         order: list[str] = []
         # Round-robin so each library's best matches surface near the top.
@@ -120,7 +176,7 @@ class Catalog:
         if available_first:
             merged.sort(key=lambda b: not b.available)  # stable: keeps relevance order
         has_more = any(page * PER_LIBRARY_PAGE < total for _, _, total in results)
-        return Page(merged, has_more, sum(total for _, _, total in results))
+        return Page(merged, has_more, sum(total for _, _, total in results), missed)
 
     def search(self, query: str, page: int = 1) -> Page:
         """Free-text search over everything he's allowed to see, in relevance order.

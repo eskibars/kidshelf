@@ -110,7 +110,8 @@ class BBWorld:
     def seen(self, library: str, *products) -> None:  # type: ignore[no-untyped-def]
         """Stock a library and let the catalog see it, as a search would."""
         self.bb.stock(library, *products)
-        self.catalog.search("anything")
+        self._searches = getattr(self, "_searches", 0) + 1
+        self.catalog.search(f"anything {self._searches}")  # a repeated search is answered from memory
 
 
 @pytest.fixture

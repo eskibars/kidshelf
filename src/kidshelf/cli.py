@@ -23,6 +23,7 @@ import argparse
 import logging
 import socket
 import sys
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -230,7 +231,7 @@ def cmd_bb_fields(app: App, _: argparse.Namespace) -> None:
         except LibraryError as e:
             print(f"{cfg.label}: sign-in failed: {e}")
             continue
-        print(f"{cfg.label}: {len(raws)} entries in /api/v1/loans")
+        print(f"{cfg.label}: {len(raws)} loans and reservations")
         if raws:
             print(json.dumps(_shape(raws[0]), indent=2))
             loan_id = str(raws[0].get("id") or "")
@@ -312,6 +313,12 @@ def cmd_serve(app: App, args: argparse.Namespace) -> None:
     lan_ip = local_ip()
     print(f"kidshelf serving on {host}:{port}")
     print(f"In KOReader: Search > OPDS catalog > + > URL  http://{lan_ip}:{port}/opds")
+
+    def warm() -> None:  # so his first search doesn't wait for sign-ins
+        app.catalog.warm()
+        app.shelf.known_loans()
+
+    threading.Thread(target=warm, name="warm-up", daemon=True).start()
     intakes = []
     if app.manual:
         from . import intake

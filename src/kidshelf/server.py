@@ -23,7 +23,7 @@ from urllib.parse import quote
 from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.responses import HTMLResponse, PlainTextResponse, Response
 
-from .catalog import Book, Catalog
+from .catalog import Book, Catalog, Page
 from .config import Config
 from .errors import LibraryError
 from .manual import DeliveryError
@@ -90,6 +90,17 @@ def book_entry(book: Book, *, have: set[str], loans_left: int, manual: bool = Fa
 def create_app(config: Config, shelf: Shelf, catalog: Catalog) -> FastAPI:
     app = FastAPI(title="kidshelf", docs_url=None, redoc_url=None)
 
+    @app.middleware("http")
+    async def head_without_work(request: Request, call_next):  # type: ignore[no-untyped-def]
+        """KOReader sends HEAD before every GET, only to look for Last-Modified (we never
+        send it). Answer straight away: building the page would mean searching every
+        library twice. Links that act (borrow, confirm) stay 405."""
+        path = request.url.path
+        if (request.method != "HEAD" or not path.startswith("/opds")
+                or path.startswith("/opds/book/") or path.endswith("/yes")):
+            return await call_next(request)
+        return Response(b"", media_type=ATOM_XML, headers={"Cache-Control": "no-store"})
+
     if config.server.username and config.server.password:
         expected = "Basic " + base64.b64encode(
             f"{config.server.username}:{config.server.password}".encode()
@@ -105,17 +116,6 @@ def create_app(config: Config, shelf: Shelf, catalog: Catalog) -> FastAPI:
                 return await call_next(request)
             return Response(status_code=401, headers={"WWW-Authenticate": 'Basic realm="kidshelf"'})
 
-    @app.middleware("http")
-    async def head_as_get(request: Request, call_next):  # type: ignore[no-untyped-def]
-        """KOReader sends HEAD before every GET. Answer it for read-only pages, saving a
-        round trip, but never for links that act (borrow, confirm): those stay 405."""
-        path = request.url.path
-        if request.method != "HEAD" or path.startswith("/opds/book/") or path.endswith("/yes"):
-            return await call_next(request)
-        request.scope["method"] = "GET"
-        r = await call_next(request)
-        return Response(b"", status_code=r.status_code, headers=dict(r.headers))
-
     manual = shelf.manual
 
     if manual:
@@ -125,9 +125,6 @@ def create_app(config: Config, shelf: Shelf, catalog: Catalog) -> FastAPI:
             if request.url.path.startswith("/opds"):
                 manual.links.learn(str(request.base_url))
             return await call_next(request)
-
-    def have_ids() -> set[str]:
-        return {ln.title_id for ln in shelf.loans()}
 
     @app.get("/healthz")
     def healthz() -> dict[str, str]:
@@ -157,16 +154,23 @@ def create_app(config: Config, shelf: Shelf, catalog: Catalog) -> FastAPI:
     def opensearch() -> Response:
         return Response(OPENSEARCH, media_type="application/opensearchdescription+xml")
 
-    def book_feed(self_href: str, title: str, books: list[Book], next_href: str | None,
+    def book_feed(self_href: str, title: str, result: Page, next_href: str | None,
                   empty: str) -> Response:
+        books = result.books
         feed = Feed(f"urn:kidshelf:{self_href}", title, self_href, kind="acquisition",
                     next_href=next_href)
-        have, left = have_ids(), shelf.loans_left()
+        # Last known loans: a page of results must never wait for a library sign-in.
+        loans = shelf.known_loans()
+        have, left = {ln.title_id for ln in loans}, max(0, shelf.rules.max_loans - len(loans))
         asked = frozenset(h.title_id for h in manual.all_holds()) if manual else frozenset()
         for b in books:
             feed.add(book_entry(b, have=have, loans_left=left, manual=shelf.is_manual(b.id),
                                 asked=asked))
-        if not books:
+        if result.missed:
+            feed.add(Entry("urn:kidshelf:retry",
+                           "Some books are still coming. Tap to look again." if books else
+                           "The library is slow today. Tap to try again.").nav(self_href))
+        elif not books:
             feed.add(Entry("urn:kidshelf:empty", empty).nav("/opds"))
         return atom(feed)
 
@@ -178,7 +182,7 @@ def create_app(config: Config, shelf: Shelf, catalog: Catalog) -> FastAPI:
         result = catalog.search(q, page)
         nxt = f"/opds/search?q={quote(q)}&page={page + 1}" if result.has_more else None
         return book_feed(f"/opds/search?q={quote(q)}&page={page}", f"Search: {q}",
-                         result.books, nxt, f'Nothing found for "{q}". Tap to go back.')
+                         result, nxt, f'Nothing found for "{q}". Tap to go back.')
 
     @app.get("/opds/shelf/{name}")
     def browse(name: str, page: int = 1) -> Response:
@@ -186,7 +190,7 @@ def create_app(config: Config, shelf: Shelf, catalog: Catalog) -> FastAPI:
             return PlainTextResponse("No such shelf", status_code=404)
         result = catalog.browse(name, page)
         nxt = f"/opds/shelf/{name}?page={page + 1}" if result.has_more else None
-        return book_feed(f"/opds/shelf/{name}?page={page}", SHELVES[name], result.books, nxt,
+        return book_feed(f"/opds/shelf/{name}?page={page}", SHELVES[name], result, nxt,
                          "Nothing here right now. Tap to go back.")
 
     @app.get("/opds/mine")

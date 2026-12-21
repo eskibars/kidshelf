@@ -8,10 +8,11 @@ Undocumented: mapped from the web app's own JavaScript (2026-12).
 - Search is public (no login).
 - Account calls use the `session` cookie set by
   POST /api/v1/auth/login {username: card number, password: PIN}.
-- Loans and reservations both live under /api/v1/loans:
-      GET    /api/v1/loans                                   both, {"loans": [...]}
-      PUT    /api/v1/loans/checkout?productId=X&loanType=loan|reserve
-      DELETE /api/v1/loans/{id}                              return early / cancel reservation
+- Loans and reservations both live under /api/v3/loans (moved from /api/v1/loans,
+  which started answering 404, some time between 2026-12-06 and 2026-12-21):
+      GET    /api/v3/loans/buckets?size=200    both, {"slots": [{"items": [{product, loan}]}]}
+      POST   /api/v3/loans?productId=X&loanType=loan|reserve
+      DELETE /api/v3/loans/{id}                return early / cancel reservation
   Download info (`downloadInfo.acsUrl`, the .acsm link) is on the loan's
   access page /home/my-loans/access/{id}.
 """
@@ -39,6 +40,8 @@ log = logging.getLogger(__name__)
 # A current browser: older ones are redirected to /outdated.html.
 USER_AGENT = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 "
               "(KHTML, like Gecko) Version/17.0 Safari/605.1.15")
+SEARCH_TIMEOUT = 10.0  # seconds; KOReader has given up by then anyway
+LOANS_PAGE = 200
 SEARCH_FIELDS = ("TITLE", "SERIES", "AUTHOR", "NARRATOR", "GENRE", "ISBN")
 COMICS_GENRE = "1330"  # "Comics & Graphic Novels"
 # kidshelf maturity levels -> BorrowBox ageCategory filter values
@@ -104,16 +107,21 @@ def find_dict_with(obj: Any, key: str) -> dict[str, Any] | None:
     return None
 
 
-def days_until(epoch_ms: Any, now: float | None = None) -> int | None:
-    if not isinstance(epoch_ms, (int, float)):
+def _epoch_seconds(value: float) -> float:
+    """BorrowBox mixes epoch seconds and milliseconds; its web app tells them apart like this."""
+    return value if abs(value) < 1e11 else value / 1000
+
+
+def days_until(epoch: Any, now: float | None = None) -> int | None:
+    if not isinstance(epoch, (int, float)):
         return None
-    return max(0, math.ceil((epoch_ms / 1000 - (now or time.time())) / 86400))
+    return max(0, math.ceil((_epoch_seconds(epoch) - (now or time.time())) / 86400))
 
 
 def iso_date(value: Any) -> str:
-    """BorrowBox dates come as epoch milliseconds or ISO strings."""
+    """BorrowBox dates come as epoch seconds, epoch milliseconds or ISO strings."""
     if isinstance(value, (int, float)):
-        return datetime.fromtimestamp(value / 1000).date().isoformat()
+        return datetime.fromtimestamp(_epoch_seconds(value)).date().isoformat()
     return str(value or "")[:10]
 
 
@@ -133,6 +141,24 @@ def first_author(product: dict[str, Any]) -> str:
         if a.get("name"):
             return str(a["name"])
     return ""
+
+
+def bucket_loans(data: Any) -> list[dict[str, Any]]:
+    """Flatten GET /api/v3/loans/buckets into one dict per loan or reservation:
+    {"id", "loanType": "active" | "reserve", "endDate", ..., "product": {...}}.
+
+    Magazines nest their loans under `issues`; an entry without a loan is only a heading.
+    """
+    out = []
+    for slot in data.get("slots") or []:
+        for item in slot.get("items") or []:
+            for entry in (item, *(item.get("issues") or [])):
+                loan = entry.get("loan") or {}
+                if loan.get("loanType") not in ("active", "reserve"):
+                    continue
+                out.append({**loan, "id": str(loan.get("loanId") or ""),
+                            "product": entry.get("product") or {}})
+    return out
 
 
 def product_to_title(p: dict[str, Any]) -> Title:
@@ -249,7 +275,8 @@ class BorrowBox:
             "fuzzy": False,
             "filters": filters or {},
         }
-        d = self._json("POST", "/api/v1/search/products", params=params, json=body)
+        d = self._json("POST", "/api/v1/search/products", params=params, json=body,
+                       timeout=SEARCH_TIMEOUT)
         return d.get("products") or [], d.get("totalCount") or {}
 
     # --- account ----------------------------------------------------------------
@@ -261,8 +288,11 @@ class BorrowBox:
 
     def loans(self) -> list[dict[str, Any]]:
         """Active loans *and* reservations."""
-        d = self._json("GET", "/api/v1/loans")
-        return list(d.get("loans") or []) if isinstance(d, dict) else list(d or [])
+        d = self._json("GET", "/api/v3/loans/buckets", params={"size": LOANS_PAGE})
+        if not isinstance(d, dict) or "slots" not in d:
+            # Fail loudly: reading a changed answer as "no loans" would lift his loan limit.
+            raise BorrowBoxError("GET /api/v3/loans/buckets: no `slots` in the answer")
+        return bucket_loans(d)
 
     def loan_status(self) -> dict[str, dict[str, Any]]:
         """productId -> {active, reserved, inLoanHistory, productOpened}"""
@@ -270,23 +300,16 @@ class BorrowBox:
         return dict(d.get("loans") or {}) if isinstance(d, dict) else {}
 
     def checkout(self, product_id: str, loan_type: str = "loan") -> dict[str, Any]:
-        d = self._json("PUT", "/api/v1/loans/checkout",
+        d = self._json("POST", "/api/v3/loans",
                        params={"productId": product_id, "loanType": loan_type})
         return d if isinstance(d, dict) else {}
 
     def return_loan(self, loan_id: str) -> None:
         """Return a loan early, or cancel a reservation."""
-        self._request("DELETE", f"/api/v1/loans/{loan_id}")
+        self._request("DELETE", f"/api/v3/loans/{loan_id}")
 
     def access_info(self, loan_id: str) -> dict[str, Any]:
         """{product, downloadInfo: {acsUrl, unprotectedUrl, ...}} for a loan."""
-        try:
-            found = find_dict_with(self._json("GET", f"/api/v1/loans/{loan_id}"), "downloadInfo")
-            if found:
-                return found
-        except BorrowBoxError as e:
-            if e.status not in (404, 405):
-                raise
         # The web app renders this page server-side; its data is in __NEXT_DATA__.
         r = self._request("GET", f"/home/my-loans/access/{loan_id}", accept="text/html")
         m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', r.text, re.S)

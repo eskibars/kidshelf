@@ -5,17 +5,30 @@ import json
 import httpx
 import pytest
 
+from kidshelf.bbprovider import classify
 from kidshelf.borrowbox import BorrowBox, BorrowBoxError, days_until, iso_date, product_to_title
 
 HOME = '<html><head><title data-next-head="">Westside City Library - ST - BorrowBox</title></head>' \
        '<script>{"siteId":"4242"}</script></html>'
 
 
+BUCKETS = {"slots": [
+    {"key": "eBooks", "items": [
+        {"product": {"productId": "P1"}, "loan": {"loanId": 7, "loanType": "active", "endDate": 1798000000}},
+        {"product": {"productId": "P2"}, "loan": {"loanId": 9, "loanType": "reserve"}},
+        {"product": {"productId": "P3"}, "loan": {"loanType": "none"}}]},
+    {"key": "eMagazines", "items": [
+        {"product": {"productId": "MAG"}, "issues": [
+            {"product": {"productId": "M1"}, "loan": {"loanId": 11, "loanType": "active"}}]}]},
+    {"key": "eAudiobooks", "items": []},
+]}
+
+
 class Site:
     def __init__(self) -> None:
         self.requests: list[httpx.Request] = []
+        self.buckets: dict = BUCKETS
         self.session_valid = True
-        self.loan_api = True  # GET /api/v1/loans/{id} has downloadInfo
 
     def __call__(self, req: httpx.Request) -> httpx.Response:
         self.requests.append(req)
@@ -30,23 +43,19 @@ class Site:
                                              "totalCount": {"eBooks": 1}})
         if not self.session_valid:
             return httpx.Response(401, json={"errorKeys": ["err.auth.required"]})
-        if path == "/api/v1/loans":
-            return httpx.Response(200, json={"loans": [{"id": "7"}]})
-        if path == "/api/v1/loans/checkout":
+        if path == "/api/v3/loans/buckets":
+            return httpx.Response(200, json=self.buckets)
+        if path == "/api/v3/loans" and req.method == "POST":
             if req.url.params["productId"] == "GONE":
                 return httpx.Response(400, json={"errorKeys": ["err.loan.request.invalid.availableOnlyForReserve"],
                                                  "localizedMessages": ["Only for reserve"]})
-            return httpx.Response(200, json={"id": "8"})
-        if path == "/api/v1/loans/7" and req.method == "GET":
-            if self.loan_api:
-                return httpx.Response(200, json={"product": {}, "downloadInfo": {"acsUrl": "https://acs.example/x.acsm"}})
-            return httpx.Response(404)
+            return httpx.Response(200, json={"loanId": "8"})
         if path == "/home/my-loans/access/7":
             data = {"props": {"pageProps": {"accessInfo": {"product": {}, "downloadInfo": {"acsUrl": "/acs/7.acsm"}}}}}
             return httpx.Response(200, text=f'<script id="__NEXT_DATA__" type="application/json">{json.dumps(data)}</script>')
-        if path in ("/x.acsm", "/acs/7.acsm"):
+        if path == "/acs/7.acsm":
             return httpx.Response(200, content=b'<fulfillmentToken xmlns="http://ns.adobe.com/adept"/>')
-        if path == "/api/v1/loans/7" and req.method == "DELETE":
+        if path == "/api/v3/loans/7" and req.method == "DELETE":
             return httpx.Response(204)
         return httpx.Response(404)
 
@@ -88,9 +97,34 @@ def test_login_body_and_relogin_on_expired_session(bb, site):
     bb.login("CARD", "PIN")
     assert json.loads(site.requests[-1].content) == {"username": "CARD", "password": "PIN"}
     site.session_valid = False
-    assert bb.loans() == [{"id": "7"}]
+    assert [ln["id"] for ln in bb.loans()] == ["7", "9", "11"]
     paths = [r.url.path for r in site.requests]
-    assert paths[-3:] == ["/api/v1/loans", "/api/v1/auth/login", "/api/v1/loans"]
+    assert paths[-3:] == ["/api/v3/loans/buckets", "/api/v1/auth/login", "/api/v3/loans/buckets"]
+
+
+def test_loans_flattens_buckets(bb):
+    bb.login("CARD", "PIN")
+    loans = bb.loans()
+    assert [(ln["product"]["productId"], classify(ln, None)) for ln in loans] == [
+        ("P1", "loan"), ("P2", "reserve"), ("M1", "loan")]
+    assert iso_date(loans[0]["endDate"]).startswith("2026-12-")
+
+
+def test_unrecognised_loans_answer_is_an_error_not_no_loans(bb, site):
+    site.buckets = {"somethingElse": []}
+    bb.login("CARD", "PIN")
+    with pytest.raises(BorrowBoxError, match="slots"):
+        bb.loans()
+
+
+def test_checkout_and_return_requests(bb, site):
+    bb.login("CARD", "PIN")
+    bb.checkout("P1", "reserve")
+    req = site.requests[-1]
+    assert (req.method, req.url.path, dict(req.url.params)) == (
+        "POST", "/api/v3/loans", {"productId": "P1", "loanType": "reserve"})
+    bb.return_loan("7")
+    assert (site.requests[-1].method, site.requests[-1].url.path) == ("DELETE", "/api/v3/loans/7")
 
 
 def test_checkout_error_keys(bb):
@@ -101,13 +135,7 @@ def test_checkout_error_keys(bb):
     assert "Only for reserve" in str(e.value)
 
 
-def test_download_acsm_from_loan_api(bb):
-    bb.login("CARD", "PIN")
-    assert bb.download_acsm("7").startswith(b"<fulfillmentToken")
-
-
-def test_download_acsm_falls_back_to_access_page(bb, site):
-    site.loan_api = False
+def test_download_acsm_from_access_page(bb, site):
     bb.login("CARD", "PIN")
     assert bb.download_acsm("7").startswith(b"<fulfillmentToken")
     assert site.requests[-1].url.path == "/acs/7.acsm"
@@ -140,6 +168,7 @@ def test_product_to_title():
 
 def test_dates():
     assert days_until(1_000_000_000_000 + 86400_000 * 2.5, now=1_000_000_000) == 3
+    assert days_until(1_000_000_000 + 86400 * 2.5, now=1_000_000_000) == 3  # seconds work too
     assert days_until(None) is None
     assert iso_date("2026-12-20T00:00:00Z") == "2026-12-20"
     assert len(iso_date(1798000000000)) == 10

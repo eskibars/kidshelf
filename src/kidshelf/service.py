@@ -103,6 +103,21 @@ class Shelf:
         """His loans: anything kidshelf borrowed, plus everything on kid cards."""
         return sorted(self._gather("loans"), key=lambda x: x.due)
 
+    def known_loans(self) -> list[Loan]:
+        """His loans as last seen, without waiting for a slow library.
+
+        Only for labelling search results: every action checks the real loans itself.
+        """
+        out = []
+        for p in self.providers:
+            try:
+                items = getattr(p, "known_loans", p.all_loans)()
+            except (LibraryError, OSError) as e:
+                log.warning("%s loans unavailable: %s", p.name, e)
+                continue
+            out.extend(i for i in items if self._his("loans", i))
+        return out
+
     def holds(self) -> list[Hold]:
         return self._gather("holds")
 

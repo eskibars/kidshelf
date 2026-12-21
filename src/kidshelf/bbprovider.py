@@ -17,6 +17,7 @@ import re
 import threading
 import time
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable
 
 import httpx
@@ -71,15 +72,19 @@ class BorrowBoxSource:
         self._lock = threading.Lock()
 
     def libraries(self) -> list[Library]:
-        out = []
-        for key, bb in self.sites.items():
+        def one(item: tuple[str, BorrowBox]) -> Library | None:
+            key, bb = item
             try:
                 bb.bootstrap()
             except (LibraryError, httpx.HTTPError) as e:
                 log.warning("BorrowBox %s unreachable: %s", key, e)
-                continue
-            out.append(Library(key, int(bb.site_id or 0), bb.name, provider="borrowbox"))
-        return out
+                return None
+            return Library(key, int(bb.site_id or 0), bb.name, provider="borrowbox")
+
+        if not self.sites:
+            return []
+        with ThreadPoolExecutor(max_workers=min(8, len(self.sites))) as pool:
+            return [lib for lib in pool.map(one, self.sites.items()) if lib]
 
     def library_name(self, key: str) -> str:
         bb = self.sites.get(key)
@@ -123,7 +128,7 @@ class BorrowBoxSource:
 
 
 def classify(raw: dict[str, Any], status: dict[str, dict[str, Any]] | None) -> str | None:
-    """"loan" or "reserve" for an entry of GET /api/v1/loans; None if it can't tell
+    """"loan" or "reserve" for an entry of BorrowBox.loans(); None if it can't tell
     without /api/v1/loan-status."""
     for key in ("loanType", "type", "kind", "state", "status", "loanStatus"):
         v = raw.get(key)
@@ -155,9 +160,12 @@ class BorrowBoxCards:
         self.factory = factory
         self.errors: dict[str, str] = {}  # card id -> last sign-in/sync error
         self._sessions: dict[str, BorrowBox] = {}
+        self._session_locks = {cid: threading.Lock() for cid in self.by_id}
         self._sync: dict[str, list[tuple[str, dict[str, Any]]]] | None = None
         self._sync_at = 0.0
-        self._lock = threading.RLock()
+        self._known: dict[str, list[tuple[str, dict[str, Any]]]] = {}  # last answer per card
+        self._lock = threading.RLock()  # one sync at a time
+        self._refreshing = threading.Lock()  # held while a background sync runs
 
     def owns(self, title_id: str) -> bool:
         return title_id.startswith("bb-")
@@ -165,7 +173,7 @@ class BorrowBoxCards:
     # --- sessions and sync ------------------------------------------------------
 
     def session(self, card_id: str) -> BorrowBox:
-        with self._lock:
+        with self._session_locks[card_id]:
             s = self._sessions.get(card_id)
             if s is None:
                 cfg = self.by_id[card_id]
@@ -175,28 +183,57 @@ class BorrowBoxCards:
             return s
 
     def sync(self, force: bool = False) -> dict[str, list[tuple[str, dict[str, Any]]]]:
-        """card id -> [(kind, raw loan)] for every card that answered."""
+        """card id -> [(kind, raw loan)], all cards at once. A card that doesn't answer
+        keeps its last known loans, so a blip can't hide his books or lift his limit."""
         with self._lock:
-            if not force and self._sync is not None and time.monotonic() - self._sync_at < SYNC_TTL:
-                return self._sync
+            if not force and self._fresh():
+                return self._sync  # type: ignore[return-value]
             out: dict[str, list[tuple[str, dict[str, Any]]]] = {}
             errors: dict[str, str] = {}
-            for cid in self.by_id:
+
+            def one(cid: str) -> None:
                 try:
-                    s = self.session(cid)
-                    raws = s.loans()
-                    kinds = [classify(r, None) for r in raws]
-                    if None in kinds:
-                        status = s.loan_status()
-                        kinds = [classify(r, status) for r in raws]
-                    out[cid] = [(k or "loan", r) for k, r in zip(kinds, raws)]
+                    out[cid] = self._fetch(cid)
                 except (LibraryError, httpx.HTTPError) as e:
                     errors[cid] = str(e)
                     log.warning("BorrowBox %s: %s", self.by_id[cid].label, e)
-                    self._sessions.pop(cid, None)  # sign in afresh next time
-            self._sync, self._sync_at, self.errors = out, time.monotonic(), errors
+                    if isinstance(e, LibraryError) and e.status in (401, 403):
+                        self._sessions.pop(cid, None)  # sign in afresh next time
+
+            if self.by_id:
+                with ThreadPoolExecutor(max_workers=min(8, len(self.by_id))) as pool:
+                    list(pool.map(one, self.by_id))
             self._reconcile(out)
-            return out
+            self._known = {**self._known, **out}
+            self._sync, self._sync_at, self.errors = self._known, time.monotonic(), errors
+            return self._sync
+
+    def _fresh(self) -> bool:
+        return self._sync is not None and time.monotonic() - self._sync_at < SYNC_TTL
+
+    def _fetch(self, cid: str) -> list[tuple[str, dict[str, Any]]]:
+        s = self.session(cid)
+        raws = s.loans()
+        kinds = [classify(r, None) for r in raws]
+        if None in kinds:
+            status = s.loan_status()
+            kinds = [classify(r, status) for r in raws]
+        return [(k or "loan", r) for k, r in zip(kinds, raws)]
+
+    def refresh_soon(self) -> None:
+        """Start a sync in the background if the last one is old. Never waits."""
+        if self._fresh() or not self._refreshing.acquire(blocking=False):
+            return
+
+        def run() -> None:
+            try:
+                self.sync()
+            except Exception:
+                log.exception("BorrowBox background sync failed")
+            finally:
+                self._refreshing.release()
+
+        threading.Thread(target=run, name="borrowbox-sync", daemon=True).start()
 
     def invalidate(self) -> None:
         with self._lock:
@@ -274,6 +311,12 @@ class BorrowBoxCards:
 
     def all_loans(self) -> list[Loan]:
         return [self._loan(cid, raw) for cid, items in self.sync().items()
+                for kind, raw in items if kind == "loan"]
+
+    def known_loans(self) -> list[Loan]:
+        """Loans as of the last sync, without waiting for BorrowBox."""
+        self.refresh_soon()
+        return [self._loan(cid, raw) for cid, items in self._known.items()
                 for kind, raw in items if kind == "loan"]
 
     def all_holds(self) -> list[Hold]:

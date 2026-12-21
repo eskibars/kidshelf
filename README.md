@@ -211,8 +211,14 @@ published (`.github/workflows/release.yml`):
 | `plugin-v1.2.3` | `kidshelf.koplugin-1.2.3.zip`, attached to the release |
 
 Tick **Set as a pre-release** to leave `:latest` where it is. The version comes from the
-tag, so no file needs changing first. If a run fails, fix the cause and use **Re-run failed
-jobs** in the Actions tab. To build the zip yourself: `scripts/build-plugin-zip.sh 1.2.3`.
+tag, so no file needs changing first. To build the zip yourself:
+`scripts/build-plugin-zip.sh 1.2.3`.
+
+- **If a run fails:** for a temporary problem, use **Re-run failed jobs** in the Actions tab.
+  That reruns the same code, so if the code or the tag was wrong, fix it on `main` and
+  publish a new version.
+- **After the first server release:** check that the package is public (GitHub → Packages →
+  kidshelf → Package settings). Otherwise `docker run` needs a login to download it.
 
 ## Findings (2026-12-06)
 

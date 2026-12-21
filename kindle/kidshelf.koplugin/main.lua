@@ -128,6 +128,9 @@ end
 --- Opens the OPDS browser without letting Zen UI load its default catalog first.
 function Kidshelf:openBrowser(server)
     local OPDSBrowser = require("opdsbrowser")
+    -- KOReader keeps track of one browser only: with two open, closing the second crashes the first.
+    local open_already = self.ui.opds.opds_browser
+    if open_already then open_already.close_callback() end
     OPDSBrowser._zen_default_navigated = true
     local ok, err = pcall(function() self.ui.opds:onShowOPDSCatalog() end)
     OPDSBrowser._zen_default_navigated = nil

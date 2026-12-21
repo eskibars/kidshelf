@@ -179,6 +179,7 @@ def create_app(config: Config, shelf: Shelf, catalog: Catalog) -> FastAPI:
         q = q.strip()
         if not q:
             return atom(message_feed("/opds/search", "Search", "Type something to search for.", HOME_BACK))
+        shelf.known_loans()  # starts a refresh, so it runs alongside the search
         result = catalog.search(q, page)
         nxt = f"/opds/search?q={quote(q)}&page={page + 1}" if result.has_more else None
         return book_feed(f"/opds/search?q={quote(q)}&page={page}", f"Search: {q}",
@@ -188,6 +189,7 @@ def create_app(config: Config, shelf: Shelf, catalog: Catalog) -> FastAPI:
     def browse(name: str, page: int = 1) -> Response:
         if name not in SHELVES:
             return PlainTextResponse("No such shelf", status_code=404)
+        shelf.known_loans()  # starts a refresh, so it runs alongside the search
         result = catalog.browse(name, page)
         nxt = f"/opds/shelf/{name}?page={page + 1}" if result.has_more else None
         return book_feed(f"/opds/shelf/{name}?page={page}", SHELVES[name], result, nxt,

@@ -198,7 +198,7 @@ class FakeBorrowBox:
             raise self._err("err.product.notFound", 404)
         self.world.next_id += 1
         loan = {"id": str(self.world.next_id), "loanType": "LOAN" if loan_type == "loan" else "RESERVE",
-                "endDate": 1798000000000, "product": product}
+                "endDate": 4102444800000, "product": product}  # 2100: never overdue in tests
         self.world.accounts[self.user]["loans"].append(loan)  # type: ignore[index]
         return loan
 

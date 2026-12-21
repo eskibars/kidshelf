@@ -1,9 +1,10 @@
+import httpx
 import pytest
-from fakes import bb_product, title
+from fakes import FakeBorrowBox, bb_product, title
 from fastapi.testclient import TestClient
 
 from kidshelf.bbprovider import card_id_for, classify
-from kidshelf.borrowbox import ERR_NO_CREDITS, ERR_ONLY_FOR_LOAN, ERR_RETURN_ADE
+from kidshelf.borrowbox import ERR_NO_CREDITS, ERR_ONLY_FOR_LOAN, ERR_RETURN_ADE, BorrowBoxError
 from kidshelf.server import create_app
 from kidshelf.service import ShelfError
 
@@ -82,6 +83,72 @@ def test_out_of_credits_everywhere_says_so(bbworld):
         bbworld.shelf.get_acsm("bb-P")
 
 
+UNCLEAR = [BorrowBoxError("expected JSON, got '<html>'", 200), BorrowBoxError("bad gateway", 502),
+           httpx.ReadTimeout("timed out")]
+
+
+def unclear_checkout(monkeypatch, error, *, goes_through, card="W1"):
+    real = FakeBorrowBox.checkout
+
+    def checkout(self, *args):
+        if self.user != card:
+            return real(self, *args)
+        if goes_through:
+            real(self, *args)
+        raise error
+
+    monkeypatch.setattr(FakeBorrowBox, "checkout", checkout)
+
+
+def holding(w):
+    return [n for n, acct in w.bb.accounts.items() if acct["loans"]]
+
+
+@pytest.mark.parametrize("error", UNCLEAR)
+def test_unclear_answer_never_borrows_twice(bbworld, monkeypatch, error):
+    bbworld.seen("westside", bb_product("P"))
+    bbworld.seen("eastside", bb_product("P"))
+    unclear_checkout(monkeypatch, error, goes_through=True)
+    bbworld.shelf.get_acsm("bb-P")
+    assert holding(bbworld) == ["W1"]
+    assert f"{WYN}:bb-P" in bbworld.state.tracked("loans")
+
+
+@pytest.mark.parametrize("error", UNCLEAR)
+def test_unclear_answer_that_didnt_borrow_tries_the_next_card(bbworld, monkeypatch, error):
+    bbworld.seen("westside", bb_product("P"))
+    bbworld.seen("eastside", bb_product("P"))
+    unclear_checkout(monkeypatch, error, goes_through=False)
+    bbworld.shelf.get_acsm("bb-P")
+    assert [ln.title_id for ln in bbworld.shelf.loans()] == ["bb-P"]
+    assert "W1" not in holding(bbworld) and len(holding(bbworld)) == 1
+
+
+def test_unclear_answer_that_cant_be_checked_stops(bbworld, monkeypatch):
+    bbworld.seen("westside", bb_product("P"))
+    bbworld.seen("eastside", bb_product("P"))
+    unclear_checkout(monkeypatch, UNCLEAR[1], goes_through=True)
+    real = FakeBorrowBox.loans
+
+    def loans(self):
+        if self.user == "W1" and self.world.accounts["W1"]["loans"]:
+            raise BorrowBoxError("bad gateway", 502)
+        return real(self)
+
+    monkeypatch.setattr(FakeBorrowBox, "loans", loans)
+    with pytest.raises(ShelfError, match="grown-up to check"):
+        bbworld.shelf.get_acsm("bb-P")
+    assert holding(bbworld) == ["W1"]
+
+
+def test_unclear_answer_never_reserves_twice(bbworld, monkeypatch):
+    bbworld.seen("westside", bb_product("R", available=False))
+    bbworld.seen("eastside", bb_product("R", available=False))
+    unclear_checkout(monkeypatch, UNCLEAR[0], goes_through=True)
+    assert "waiting list" in bbworld.shelf.place_hold("bb-R")
+    assert holding(bbworld) == ["W1"]
+
+
 def test_second_download_reuses_loan(bbworld):
     bbworld.seen("westside", bb_product("P"))
     bbworld.shelf.get_acsm("bb-P")
@@ -133,7 +200,7 @@ def test_return_refused_after_adobe_fulfilment_explains(bbworld):
     bbworld.shelf.get_acsm("bb-P")
     loan_id = bbworld.shelf.loans()[0].ref
     bbworld.bb.return_error[loan_id] = ERR_RETURN_ADE
-    with pytest.raises(ShelfError, match="goes back by itself on 2026-"):
+    with pytest.raises(ShelfError, match=r"goes back by itself on \d{4}-"):
         bbworld.shelf.return_loan(WYN, "bb-P")
     assert [ln.title_id for ln in bbworld.shelf.loans()] == ["bb-P"]
 

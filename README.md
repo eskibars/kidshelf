@@ -100,6 +100,15 @@ change. Logs: `ssh my-docker-host docker logs -f kidshelf`.
 The startup message there shows the container's internal address. Use the
 host's address in KOReader instead (e.g. `http://192.168.1.20:8765/opds`).
 
+**Or run a released image** (amd64 and arm64), with `config.toml` in the current folder:
+
+```bash
+mkdir -p .state && docker run -d --name kidshelf --restart unless-stopped \
+  --user $(id -u):$(id -g) -p 8765:8765 -e TZ=Etc/UTC \
+  -v $PWD/config.toml:/app/config.toml:ro -v $PWD/.state:/app/.state \
+  ghcr.io/eskibars/kidshelf:latest
+```
+
 ### 2. Kindle
 
 1. KOReader: **Search (magnifier) → OPDS catalog → +**, name it "Library", URL
@@ -116,8 +125,9 @@ host's address in KOReader instead (e.g. `http://192.168.1.20:8765/opds`).
 It uses the catalog you added in step 2, so there's nothing else to configure. Back
 goes to the library's home page, then out.
 
-1. Copy the `kidshelf.koplugin` folder into `koreader/plugins/` on the Kindle and
-   restart KOReader.
+1. Download `kidshelf.koplugin-<version>.zip` from the newest `plugin-v…` release and
+   unzip it into `koreader/plugins/` on the Kindle (or copy `kindle/kidshelf.koplugin`
+   there). Restart KOReader.
 2. Zen UI: **Library settings → Navbar → Tabs → Add → Action**, pick **Library search**
    (under File browser), then give the tab a label and icon. Turn off Zen's own
    **Search** tab, which only searches books already on the Kindle.
@@ -188,6 +198,21 @@ JavaScript. Libby's follows
 ```bash
 uv run pytest     # fakes only, never touches real accounts
 ```
+
+## Releasing
+
+The server and the Kindle plugin have separate versions. On GitHub: **Releases → Draft a
+new release**, create a tag on `main`, then **Publish release**. The tag picks what is
+published (`.github/workflows/release.yml`):
+
+| Tag | Publishes |
+|---|---|
+| `server-v1.2.3` | Docker image `ghcr.io/eskibars/kidshelf:1.2.3` and `:latest`, after the tests pass |
+| `plugin-v1.2.3` | `kidshelf.koplugin-1.2.3.zip`, attached to the release |
+
+Tick **Set as a pre-release** to leave `:latest` where it is. The version comes from the
+tag, so no file needs changing first. If a run fails, fix the cause and use **Re-run failed
+jobs** in the Actions tab. To build the zip yourself: `scripts/build-plugin-zip.sh 1.2.3`.
 
 ## Findings (2026-12-06)
 

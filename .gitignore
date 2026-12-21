@@ -5,3 +5,4 @@ __pycache__/
 .state/
 downloads/
 config.toml
+dist/

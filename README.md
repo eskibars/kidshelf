@@ -110,6 +110,22 @@ host's address in KOReader instead (e.g. `http://192.168.1.20:8765/opds`).
 3. Tap a book → **Borrow ⬇** → **Read now**. acsm.koplugin turns the
    `.acsm` into the book.
 
+### 3. One-tap search (optional, made for Zen UI)
+
+`kindle/kidshelf.koplugin` adds a **Library search** action: tap, type, see results.
+It uses the catalog you added in step 2, so there's nothing else to configure. Back
+goes to the library's home page, then out.
+
+1. Copy the `kidshelf.koplugin` folder into `koreader/plugins/` on the Kindle and
+   restart KOReader.
+2. Zen UI: **Library settings → Navbar → Tabs → Add → Action**, pick **Library search**
+   (under File browser), then give the tab a label and icon. Turn off Zen's own
+   **Search** tab, which only searches books already on the Kindle.
+3. Zen UI: long-press the library in the OPDS catalog list → **Set as default**, so the
+   OPDS button skips the list too.
+
+Without Zen UI, the same action works from a gesture or the search menu.
+
 What he sees:
 
 - **My books**: his loans (tap to re-open), waiting list, "Return a book"
@@ -120,6 +136,18 @@ What he sees:
 
 Every action that changes something (hold, return, cancel) has a confirm page,
 because KOReader follows every tap with a plain GET.
+
+### Speed
+
+KOReader gives up on a page after 10 seconds without an answer. So kidshelf:
+
+- shows whatever the libraries returned within 6 seconds (`DEADLINE` in `catalog.py`),
+  with a "Tap to look again" entry if one was slower. Its late answer is kept for the retry;
+- never waits for a library sign-in while showing results. "You have this book" and the
+  Borrow buttons use the last known loans, and borrowing itself always checks the real ones;
+- answers KOReader's HEAD requests without doing any work.
+
+The log has a line per search with how many libraries answered and how long it took.
 
 ## Rules (server-side, can't be bypassed from the Kindle)
 
@@ -149,6 +177,7 @@ because KOReader follows every tap with a plain GET.
 | `model.py`, `errors.py` | shared `Library`/`Loan`/`Hold` and errors |
 | `opds.py`, `server.py` | OPDS feeds for KOReader |
 | `cli.py` | `kidshelf` command |
+| `kindle/kidshelf.koplugin` | KOReader plugin: one-tap library search |
 | `spike.py` | `kidshelf-spike`: public-API survey tools from the feasibility work |
 
 All the APIs are undocumented. BorrowBox's was mapped from its web app's own
@@ -196,7 +225,11 @@ Every children's eBook at all three BorrowBox libraries surveyed is
 - Series found in children's eBooks: Bluey, Captain Underpants, Diary of a Wimpy
   Kid, The Bad Guys, Big Nate, Wings of Fire, Amulet, Cat Kid. Not found: Dog
   Man, Baby-Sitters Club.
-- Early return is `DELETE /api/v1/loans/{id}` (the same call cancels a
+- Loans moved from `/api/v1/loans` to `/api/v3/loans` between 2026-12-06 and
+  2026-12-21 (the old address answers 404). `GET /api/v3/loans/buckets` lists loans and
+  reservations, `POST /api/v3/loans?loanType=loan|reserve&productId=..` borrows. If "My
+  books" goes empty again, check the log for BorrowBox warnings first.
+- Early return is `DELETE /api/v3/loans/{id}` (the same call cancels a
   reservation). The web app also has error messages for a return refused after
   Adobe fulfilment (`err.loan.return.failed.fulfilled_by_ade`) and for
   daily/weekly/monthly early-return limits. kidshelf passes these on to him in
@@ -248,8 +281,11 @@ fetches a fresh one on every download rather than storing them.
       2026-12-06): Bolinda's ACS server works as well as OverDrive's.
 - [x] Running on a home server (Docker), reachable on the LAN.
 - [x] Kindle through the home server (2026-12-06): catalog, My books, opening a
-      loan (fresh `.acsm` over Wi-Fi) and search all work. KOReader sends HEAD
-      before each GET; the server answers it for pages (never for borrow/confirm links).
+      loan (fresh `.acsm` over Wi-Fi) and search all work.
+- [ ] BorrowBox's new loans API (2026-12-21): sign-in and listing checked live on two
+      cards with no loans. Borrow, open and return still need one real try.
+- [ ] `kidshelf.koplugin` on the Kindle: tested against KOReader's own OPDS code on a
+      computer, not yet on the device.
 - [ ] A first new borrow, an early return and a waiting list, done from the Kindle.
 - [x] Libby account access via a headless browser: tried, blocked at the `.acsm` step (see above).
 - [x] Libby manual delivery: requests, contacts (ntfy/webhook/email), upload page and

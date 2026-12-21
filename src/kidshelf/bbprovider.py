@@ -18,6 +18,7 @@ import threading
 import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 from typing import Any, Callable
 
 import httpx
@@ -36,6 +37,7 @@ from .overdrive import Title
 log = logging.getLogger(__name__)
 
 SYNC_TTL = 30.0
+SIGN_IN_AGAIN = 600.0  # seconds between fresh sign-ins for a card that keeps failing oddly
 SEEN_MAX = 2000  # titles whose per-library availability we remember from searches
 
 Factory = Callable[[str], BorrowBox]
@@ -160,6 +162,7 @@ class BorrowBoxCards:
         self.factory = factory
         self.errors: dict[str, str] = {}  # card id -> last sign-in/sync error
         self._sessions: dict[str, BorrowBox] = {}
+        self._dropped_at: dict[str, float] = {}  # when an odd failure last dropped a session
         self._session_locks = {cid: threading.Lock() for cid in self.by_id}
         self._sync: dict[str, list[tuple[str, dict[str, Any]]]] | None = None
         self._sync_at = 0.0
@@ -197,8 +200,7 @@ class BorrowBoxCards:
                 except (LibraryError, httpx.HTTPError) as e:
                     errors[cid] = str(e)
                     log.warning("BorrowBox %s: %s", self.by_id[cid].label, e)
-                    if isinstance(e, LibraryError) and e.status in (401, 403):
-                        self._sessions.pop(cid, None)  # sign in afresh next time
+                    self._maybe_drop_session(cid, e)
 
             if self.by_id:
                 with ThreadPoolExecutor(max_workers=min(8, len(self.by_id))) as pool:
@@ -207,6 +209,22 @@ class BorrowBoxCards:
             self._known = {**self._known, **out}
             self._sync, self._sync_at, self.errors = self._known, time.monotonic(), errors
             return self._sync
+
+    def _maybe_drop_session(self, cid: str, e: Exception) -> None:
+        """Sign in afresh next time if the session might be the problem.
+
+        An expired session needn't answer 401/403 (it could be a login page, say), so other
+        errors count too, but only now and then: signing in for every one makes pages slow.
+        Outages (5xx, no connection) say nothing about the session.
+        """
+        if not isinstance(e, LibraryError) or (e.status or 0) >= 500:
+            return
+        now = time.monotonic()
+        if e.status not in (401, 403):
+            if now - self._dropped_at.get(cid, -SIGN_IN_AGAIN) < SIGN_IN_AGAIN:
+                return
+            self._dropped_at[cid] = now
+        self._sessions.pop(cid, None)
 
     def _fresh(self) -> bool:
         return self._sync is not None and time.monotonic() - self._sync_at < SYNC_TTL
@@ -314,10 +332,13 @@ class BorrowBoxCards:
                 for kind, raw in items if kind == "loan"]
 
     def known_loans(self) -> list[Loan]:
-        """Loans as of the last sync, without waiting for BorrowBox."""
+        """Loans as of the last sync, without waiting for BorrowBox. That can be days ago,
+        so books past their due date are left out: BorrowBox takes those back by itself."""
         self.refresh_soon()
-        return [self._loan(cid, raw) for cid, items in self._known.items()
-                for kind, raw in items if kind == "loan"]
+        today = date.today().isoformat()
+        loans = [self._loan(cid, raw) for cid, items in self._known.items()
+                 for kind, raw in items if kind == "loan"]
+        return [ln for ln in loans if not ln.due or ln.due >= today]
 
     def all_holds(self) -> list[Hold]:
         return [self._hold(cid, raw) for cid, items in self.sync().items()
@@ -341,13 +362,43 @@ class BorrowBoxCards:
         known.sort(key=lambda c: (where[c.library][1] or 9999, c.sort_key))
         return known + unknown
 
+    def _checkout(self, cfg: CardConfig, title_id: str, loan_type: str) -> dict[str, Any] | None:
+        """Borrow or reserve on one card. None if the card can't be signed in.
+
+        Raises BorrowBoxError only when it's certain nothing was borrowed, so the caller can
+        safely try the next card. BorrowBox explains its refusals with errorKeys. After any
+        other failure (a timeout, a gateway error, an answer we can't read) it may have
+        worked anyway, so look at the card before giving up on it.
+        """
+        cid = card_id_for(cfg)
+        try:
+            session = self.session(cid)
+        except (LibraryError, httpx.HTTPError) as e:
+            log.warning("BorrowBox %s: couldn't sign in: %s", cfg.label, e)
+            return None
+        try:
+            return session.checkout(product_id_of(title_id), loan_type)
+        except (BorrowBoxError, httpx.HTTPError) as e:
+            if isinstance(e, BorrowBoxError) and e.keys:
+                raise
+            log.warning("BorrowBox %s: unclear answer for %s, checking the card: %s",
+                        cfg.label, title_id, e)
+            items = self.sync(force=True).get(cid, [])
+            if any(kind == loan_type and title_id_for(self._pid(raw)) == title_id
+                   for kind, raw in items):
+                return {}
+            if cid in self.errors:
+                raise Refused("The library didn't answer properly, so the book might be borrowed "
+                              "already. Ask a grown-up to check.")
+            raise e if isinstance(e, BorrowBoxError) else BorrowBoxError(str(e))
+
     def borrow(self, title_id: str) -> Loan:
         pid = product_id_of(title_id)
         refusals: set[str] = set()
         for cfg in self._candidates(title_id, available=True):
             cid = card_id_for(cfg)
             try:
-                raw = self.session(cid).checkout(pid, "loan")
+                raw = self._checkout(cfg, title_id, "loan")
             except BorrowBoxError as e:
                 if ERR_ALREADY_ON_LOAN in e.keys:
                     self.invalidate()
@@ -356,6 +407,8 @@ class BorrowBoxCards:
                         return found
                 log.info("BorrowBox %s wouldn't lend %s: %s", cfg.label, pid, e)
                 refusals.update(e.keys)
+                continue
+            if raw is None:
                 continue
             log.info("BorrowBox: borrowed %s on %s", pid, cfg.label)
             self.invalidate()
@@ -381,7 +434,7 @@ class BorrowBoxCards:
         for cfg in self._candidates(title_id, available=False):
             cid = card_id_for(cfg)
             try:
-                self.session(cid).checkout(pid, "reserve")
+                raw = self._checkout(cfg, title_id, "reserve")
             except BorrowBoxError as e:
                 if ERR_ONLY_FOR_LOAN in e.keys:
                     raise Refused("Good news: this book is ready to borrow now! Go back and tap Borrow.")
@@ -391,6 +444,8 @@ class BorrowBoxCards:
                     if found:
                         return found, found.wait_days
                 log.info("BorrowBox %s wouldn't reserve %s: %s", cfg.label, pid, e)
+                continue
+            if raw is None:
                 continue
             self.invalidate()
             wait = where.get(cfg.library, (False, None))[1]
